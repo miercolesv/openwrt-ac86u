@@ -1,0 +1,76 @@
+#!/bin/sh /etc/rc.common
+# Start live IPv4 hardware NAT offload (ac86u_runner_nat) once per boot.
+#
+# Runner cores cannot be restarted cleanly without a reboot (fresh() returns EBUSY
+# after they have run once), so start() runs at most once per boot and stop() is
+# intentionally non-destructive. Change settings in /etc/config/runner_nat and reboot.
+
+START=19
+STOP=90
+
+MARKER=/tmp/runner-nat.started
+FW_DIR=/lib/firmware/ac86u-runner
+PARAMS=/sys/module/ac86u_runner_nat/parameters
+
+say() { logger -t runner-nat -p "daemon.$1" "$2"; }
+
+start() {
+	local enabled sw_offload max_flows idle_sec p5_pause f
+
+	if [ -e "$MARKER" ]; then
+		say notice "already attempted this boot (reboot required to restart Runner)"
+		return 0
+	fi
+
+	enabled="$(uci -q get runner_nat.main.enabled)"
+	if [ "${enabled:-0}" != "1" ]; then
+		say notice "disabled in /etc/config/runner_nat"
+		return 0
+	fi
+
+	sw_offload="$(uci -q get firewall.@defaults[0].flow_offloading)"
+	if [ "$sw_offload" = "1" ]; then
+		say notice "skipping: firewall.@defaults[0].flow_offloading=1 (set to 0 to use hardware NAT)"
+		return 0
+	fi
+
+	for f in fw_A.bin fw_B.bin fw_C.bin fw_D.bin state.bin; do
+		if [ ! -s "$FW_DIR/$f" ]; then
+			say err "missing firmware $FW_DIR/$f; leaving traffic on CPU"
+			return 0
+		fi
+	done
+
+	max_flows="$(uci -q get runner_nat.main.max_flows)"
+	idle_sec="$(uci -q get runner_nat.main.idle_sec)"
+	p5_pause="$(uci -q get runner_nat.main.p5_pause)"
+	max_flows="${max_flows:-64}"
+	idle_sec="${idle_sec:-30}"
+	p5_pause="${p5_pause:-1}"
+
+	# Mark before starting so a failed attempt is never retried in the same boot.
+	: > "$MARKER"
+
+	if [ ! -d "$PARAMS" ]; then
+		if ! modprobe ac86u_runner_nat max_flows="$max_flows" idle_sec="$idle_sec" p5_pause="$p5_pause"; then
+			say err "modprobe ac86u_runner_nat failed; leaving traffic on CPU"
+			return 0
+		fi
+	else
+		echo "$max_flows" > "$PARAMS/max_flows" 2>/dev/null || true
+		echo "$idle_sec" > "$PARAMS/idle_sec" 2>/dev/null || true
+		echo "$p5_pause" > "$PARAMS/p5_pause" 2>/dev/null || true
+	fi
+
+	if echo 1 > "$PARAMS/enable"; then
+		say notice "started (max_flows=$max_flows idle_sec=$idle_sec p5_pause=$p5_pause)"
+	else
+		say err "enable failed; leaving traffic on CPU (reboot before retrying)"
+	fi
+	return 0
+}
+
+stop() {
+	say notice "stop ignored: Runner cores cannot be restarted without rebooting"
+	return 0
+}

@@ -1,0 +1,27 @@
+From: rt-ac86u-openwrt <builder@localhost>
+Subject: [PATCH] arm64: dts: broadcom: bcmbca: rt-ac86u: reserve 48 MiB for Runner NAT
+
+Reserve a fixed 48 MiB no-map RAM region at 0x06000000 (14 MiB flow tables,
+2 MiB host ring/scratch, 32 MiB FPM packet buffers at +16 MiB) for the
+ac86u_runner_nat hardware NAT offload module. The region stays below the
+256 MiB Runner port address limit and does not overlap kernel text/data or
+the CFE stub.
+
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4906-asus-rt-ac86u.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4906-asus-rt-ac86u.dts
+@@ -26,6 +26,14 @@
+ 		reg = <0x00 0x00 0x00 0x20000000>;
+ 	};
+ 
++	reserved-memory {
++		runner_nat: runner-nat@6000000 {
++			compatible = "asus,rt-ac86u-runner-nat";
++			reg = <0x00 0x06000000 0x00 0x03000000>;
++			no-map;
++		};
++	};
++
+ 	gpio-keys-polled {
+ 		compatible = "gpio-keys-polled";
+ 		poll-interval = <20>;

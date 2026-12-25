@@ -103,7 +103,8 @@ define Device/asus_rt-ac86u
   DEVICE_ALT0_VENDOR := ASUS
   DEVICE_ALT0_MODEL := RT-AC2900
   DEVICE_DTS := broadcom/bcmbca/bcm4906-asus-rt-ac86u
-  DEVICE_PACKAGES := kmod-brcmfmac brcmfmac-firmware-4366c0-pcie-rt-ac86u wpad-basic-mbedtls
+  DEVICE_PACKAGES := kmod-brcmfmac brcmfmac-firmware-4366c0-pcie-rt-ac86u wpad-basic-mbedtls \
+	kmod-ac86u-runner-nat ac86u-runner-nat-firmware
   IMAGES := bin
   IMAGE_SIZE := 97280k
   IMAGE/bin := append-ubi | bcm4908img | bcm4908asus | check-size
