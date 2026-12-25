@@ -1,0 +1,16 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] dt-bindings: arm: bcmbca: add ASUS RT-AC86U
+
+The ASUS RT-AC86U, also sold as RT-AC2900, is a BCM4906 router.
+
+---
+--- a/Documentation/devicetree/bindings/arm/bcm/brcm,bcmbca.yaml
++++ b/Documentation/devicetree/bindings/arm/bcm/brcm,bcmbca.yaml
+@@ -32,6 +32,7 @@
+       - description: BCM4906 based boards
+         items:
+           - enum:
++              - asus,rt-ac86u
+               - netgear,r8000p
+               - tplink,archer-c2300-v1
+               - zyxel,ex3510b

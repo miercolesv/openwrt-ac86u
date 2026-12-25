@@ -54,9 +54,12 @@ function sae_password_available(config) {
 		sae_password_option(config);
 }
 
-function bss_refusal(config, band) {
+function bss_refusal(config, band, phy_features) {
 	const personal = config.auth_type in [ 'psk', 'psk2', 'sae', 'psk-sae', 'psk-sae-compat' ];
 	const kind = key_kind(config.key);
+
+	if (!iface.ap_auth_type_offered(config.auth_type, phy_features?.ap_akm_suites))
+		return 'AKM_NOT_SUPPORTED';
 
 	if (personal && !config.ppsk && kind == 'invalid')
 		return 'INVALID_WPA_PSK';
@@ -125,7 +128,7 @@ function mld_rsno2(link_config, dev_config, phy_features) {
 /* a refusal on any band refuses every link of the AP MLD */
 function mld_refusal(link_config, dev_config, phy_features, rsno2) {
 	for (let link in mld_links(link_config, dev_config, phy_features, rsno2)) {
-		const reason = bss_refusal(link.config, link.band);
+		const reason = bss_refusal(link.config, link.band, phy_features);
 		if (reason)
 			return reason;
 	}
@@ -913,7 +916,7 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 	iface.parse_encryption(config, data.config, phy_features, rsno2);
 
 	const refusal = mld ?
-		mld_refusal(link_config, data.config, phy_features, rsno2) : bss_refusal(config, data.config.band);
+		mld_refusal(link_config, data.config, phy_features, rsno2) : bss_refusal(config, data.config.band, phy_features);
 	if (refusal)
 		return refusal;
 
@@ -956,7 +959,7 @@ export function generate(interface, data, config, vlans, stas, phy_features) {
 
 	iface_interworking(config);
 
-	iface.wpa_key_mgmt(config, data.config.band);
+	iface.wpa_key_mgmt(config, data.config.band, phy_features.ap_akm_suites);
 	append_vars(config, [
 		'wpa_key_mgmt',
 	]);

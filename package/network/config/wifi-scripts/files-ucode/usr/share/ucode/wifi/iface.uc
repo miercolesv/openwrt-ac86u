@@ -4,9 +4,43 @@ import { append_value, log } from 'wifi.common';
 import * as fs from 'fs';
 
 const WLAN_CIPHER_SUITE_GCMP_256 = 0x000fac09;
+const WLAN_AKM_SUITE_8021X_SHA256 = 0x000fac05;
+const WLAN_AKM_SUITE_PSK_SHA256 = 0x000fac06;
+const WLAN_AKM_SUITE_SAE = 0x000fac08;
+const WLAN_AKM_SUITE_8021X_SUITE_B_192 = 0x000fac0c;
+const WLAN_AKM_SUITE_OWE = 0x000fac12;
+
+const auth_type_akm = {
+	'sae': WLAN_AKM_SUITE_SAE,
+	'psk-sae': WLAN_AKM_SUITE_SAE,
+	'psk-sae-compat': WLAN_AKM_SUITE_SAE,
+	'eap2': WLAN_AKM_SUITE_8021X_SHA256,
+	'eap-eap2': WLAN_AKM_SUITE_8021X_SHA256,
+	'eap192': WLAN_AKM_SUITE_8021X_SUITE_B_192,
+	'owe': WLAN_AKM_SUITE_OWE,
+};
 
 export function phy_cipher_gcmp256(phy) {
 	return WLAN_CIPHER_SUITE_GCMP_256 in (phy?.cipher_suites ?? []);
+};
+
+export function phy_ap_akm_suites(phy) {
+	let suites = null;
+
+	for (let entry in phy?.iftype_akm_suites ?? [])
+		if (entry?.iftypes?.ap)
+			suites = [ ...(suites ?? []), ...(entry.akm_suites ?? []) ];
+
+	return suites;
+};
+
+function akm_offered(ap_akm_suites, suite) {
+	return ap_akm_suites == null || suite in ap_akm_suites;
+}
+
+export function ap_auth_type_offered(auth_type, ap_akm_suites) {
+	const suite = auth_type_akm[auth_type];
+	return suite == null || akm_offered(ap_akm_suites, suite);
 };
 
 /*
@@ -233,9 +267,12 @@ export function parse_encryption(config, dev_config, phy_features, rsno2) {
 		config.rsn_override_pairwise_2 = rsno2_pairwise;
 };
 
-export function wpa_key_mgmt(config, band) {
+export function wpa_key_mgmt(config, band, ap_akm_suites) {
 	if (!config.wpa)
 		return;
+
+	const psk_sha256 = config.ieee80211w && akm_offered(ap_akm_suites, WLAN_AKM_SUITE_PSK_SHA256);
+	const eap_sha256 = config.ieee80211w && akm_offered(ap_akm_suites, WLAN_AKM_SUITE_8021X_SHA256);
 
 	switch(config.auth_type) {
 	case 'psk':
@@ -243,7 +280,7 @@ export function wpa_key_mgmt(config, band) {
 		append_value(config, 'wpa_key_mgmt', 'WPA-PSK');
 		if (config.wpa >= 2 && config.ieee80211r)
 			append_value(config, 'wpa_key_mgmt', 'FT-PSK');
-		if (config.ieee80211w)
+		if (psk_sha256)
 			append_value(config, 'wpa_key_mgmt', 'WPA-PSK-SHA256');
 		break;
 
@@ -251,7 +288,7 @@ export function wpa_key_mgmt(config, band) {
 		append_value(config, 'wpa_key_mgmt', 'WPA-EAP');
 		if (config.wpa >= 2 && config.ieee80211r)
 			append_value(config, 'wpa_key_mgmt', 'FT-EAP');
-		if (config.ieee80211w)
+		if (eap_sha256)
 			append_value(config, 'wpa_key_mgmt', 'WPA-EAP-SHA256');
 		break;
 
@@ -297,7 +334,7 @@ export function wpa_key_mgmt(config, band) {
 		}
 
 		append_value(config, 'wpa_key_mgmt', 'WPA-PSK');
-		if (config.ieee80211w)
+		if (psk_sha256)
 			append_value(config, 'wpa_key_mgmt', 'WPA-PSK-SHA256');
 		if (config.ieee80211r)
 			append_value(config, 'wpa_key_mgmt', 'FT-PSK');

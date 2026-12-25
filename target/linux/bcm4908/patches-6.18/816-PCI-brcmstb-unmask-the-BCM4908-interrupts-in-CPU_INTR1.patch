@@ -1,0 +1,47 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] PCI: brcmstb: Unmask the BCM4908 interrupts in CPU_INTR1
+
+BCM4908 gathers each controller's INTA to INTD and MSI interrupts in
+CPU_INTR1, and leaves them masked there, so neither a legacy interrupt
+nor an MSI reaches the GIC. Unmask the four INTx lines and the MSI line
+after setup. The MSI vectors stay masked in MSI_INTR2 until the MSI
+code enables them. A function with MSI enabled does not signal INTx,
+so the open INTx lines stay quiet while MSI owns the shared line.
+
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -148,6 +148,10 @@
+ 
+ #define PCIE_MSI_INTR2_BASE		0x4500
+ 
++#define PCIE_CPU_INTR1_INTR_MASK_CLEAR	0x940c
++#define  PCIE_CPU_INTR1_INTX_MASK	GENMASK(4, 1)
++#define  PCIE_CPU_INTR1_MSI_INTR	BIT(9)
++
+ /* Offsets from INTR2_CPU and MSI_INTR2 BASE offsets */
+ #define  MSI_INT_STATUS			0x0
+ #define  MSI_INT_CLR			0x8
+@@ -838,6 +842,14 @@
+ 	       pcie->cfg->soc_base == BCM4908;
+ }
+ 
++static int brcm_pcie_post_setup_bcm4908(struct brcm_pcie *pcie)
++{
++	writel(PCIE_CPU_INTR1_INTX_MASK | PCIE_CPU_INTR1_MSI_INTR,
++	       pcie->base + PCIE_CPU_INTR1_INTR_MASK_CLEAR);
++
++	return 0;
++}
++
+ static int brcm_pcie_post_setup_bcm2712(struct brcm_pcie *pcie)
+ {
+ 	static const u16 data[] = { 0x50b9, 0xbda1, 0x0094, 0x97b4, 0x5030,
+@@ -1793,6 +1805,7 @@
+ 	.soc_base	= BCM4908,
+ 	.perst_set	= brcm_pcie_perst_set_4908,
+ 	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_generic,
++	.post_setup	= brcm_pcie_post_setup_bcm4908,
+ 	.num_inbound_wins = 3,
+ };
+ 

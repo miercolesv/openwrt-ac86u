@@ -97,6 +97,23 @@ define Device/asus_gt-ax6000
 endef
 # TARGET_DEVICES += asus_gt-ax6000
 
+define Device/asus_rt-ac86u
+  DEVICE_VENDOR := ASUS
+  DEVICE_MODEL := RT-AC86U
+  DEVICE_ALT0_VENDOR := ASUS
+  DEVICE_ALT0_MODEL := RT-AC2900
+  DEVICE_DTS := broadcom/bcmbca/bcm4906-asus-rt-ac86u
+  DEVICE_PACKAGES := kmod-brcmfmac brcmfmac-firmware-4366c0-pcie-rt-ac86u wpad-basic-mbedtls
+  IMAGES := bin
+  IMAGE_SIZE := 97280k
+  IMAGE/bin := append-ubi | bcm4908img | bcm4908asus | check-size
+  ASUS_PRODUCTID := RT-AC86U
+  ASUS_BUILD_NO := 386
+  ASUS_FW_REV := 3.0.0.4
+  ASUS_EXT_NO := 52334
+endef
+TARGET_DEVICES += asus_rt-ac86u
+
 define Device/netgear_r8000p
   DEVICE_VENDOR := Netgear
   DEVICE_MODEL := R8000P

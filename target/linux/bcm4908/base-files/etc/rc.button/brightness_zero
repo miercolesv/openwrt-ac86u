@@ -1,0 +1,18 @@
+#!/bin/sh
+
+[ "${ACTION}" = "released" ] || exit 0
+
+dark=/var/run/leds-dark
+
+if [ -e "$dark" ]; then
+	rm -f "$dark"
+	/etc/init.d/led restart
+	. /etc/diag.sh
+	set_state "done"
+else
+	: > "$dark"
+	for led in /sys/class/leds/*; do
+		echo none > "$led/trigger"
+		echo 0 > "$led/brightness"
+	done
+fi

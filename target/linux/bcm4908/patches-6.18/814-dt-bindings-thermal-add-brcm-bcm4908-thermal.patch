@@ -1,0 +1,54 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] dt-bindings: thermal: add brcm,bcm4908-thermal
+
+The CPU cluster of the BCM4908 family has a thermal throttle unit in
+the BIU control block of its URB register block: a temperature register
+followed by its interrupt and threshold registers. Describe the unit as
+a thermal sensor.
+
+---
+--- /dev/null
++++ b/Documentation/devicetree/bindings/thermal/brcm,bcm4908-thermal.yaml
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/thermal/brcm,bcm4908-thermal.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Broadcom BCM4908 thermal sensor
++
++maintainers:
++  - Daaboulex <39669593+Daaboulex@users.noreply.github.com>
++
++description:
++  Thermal throttle unit of the CPU cluster in Broadcom BCM4908 family
++  SoCs, in the BIU control block of the URB register block. Its first
++  register holds the temperature reading.
++
++allOf:
++  - $ref: thermal-sensor.yaml#
++
++properties:
++  compatible:
++    const: brcm,bcm4908-thermal
++
++  reg:
++    maxItems: 1
++
++  "#thermal-sensor-cells":
++    const: 0
++
++required:
++  - compatible
++  - reg
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    thermal-sensor@21a0 {
++        compatible = "brcm,bcm4908-thermal";
++        reg = <0x21a0 0x18>;
++        #thermal-sensor-cells = <0>;
++    };

@@ -499,6 +499,7 @@ function device_capabilities(config) {
 	phy_features.ftm_responder = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_ENABLE_FTM_RESPONDER);
 	phy_features.radar_background = wiphy_ext_feature(phy, NL80211_EXT_FEATURE_RADAR_BACKGROUND);
 	phy_features.cipher_gcmp256 = iface.phy_cipher_gcmp256(phy);
+	phy_features.ap_akm_suites = iface.phy_ap_akm_suites(phy);
 }
 
 function generate(config) {

@@ -1,0 +1,82 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] PCI: brcmstb: Map BCM4908 inbound windows through UBUS
+
+BCM4908 reaches system memory over UBUS like BCM7712: each inbound
+BAR needs its UBUS remap register, and BAR1 carries the memory view
+instead of being disabled. Without it a device on the bus sees its
+DMA writes go nowhere.
+
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -832,6 +832,12 @@
+ 	return 0;
+ }
+ 
++static bool brcm_pcie_ubus_inbound(struct brcm_pcie *pcie)
++{
++	return pcie->cfg->soc_base == BCM7712 ||
++	       pcie->cfg->soc_base == BCM4908;
++}
++
+ static int brcm_pcie_post_setup_bcm2712(struct brcm_pcie *pcie)
+ {
+ 	static const u16 data[] = { 0x50b9, 0xbda1, 0x0094, 0x97b4, 0x5030,
+@@ -893,13 +899,13 @@
+ 	struct inbound_win *b = b_begin;
+ 
+ 	/*
+-	 * STB chips beside 7712 disable the first inbound window default.
++	 * STB chips beside 7712 and 4908 disable the first inbound window default.
+ 	 * Rather being mapped to system memory it is mapped to the
+ 	 * internal registers of the SoC.  This feature is deprecated, has
+ 	 * security considerations, and is not implemented in our modern
+ 	 * SoCs.
+ 	 */
+-	if (pcie->cfg->soc_base != BCM7712)
++	if (!brcm_pcie_ubus_inbound(pcie))
+ 		add_inbound_win(b++, &n, 0, 0, 0);
+ 
+ 	resource_list_for_each_entry(entry, &bridge->dma_ranges) {
+@@ -911,12 +917,12 @@
+ 		if (pcie_start < lowest_pcie_addr)
+ 			lowest_pcie_addr = pcie_start;
+ 		/*
+-		 * 7712 and newer chips may have many BARs, with each
++		 * 7712, 4908 and newer chips may have many BARs, with each
+ 		 * offering a non-overlapping viewport to system memory.
+ 		 * That being said, each BARs size must still be a power of
+ 		 * two.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712)
++		if (brcm_pcie_ubus_inbound(pcie))
+ 			add_inbound_win(b++, &n, size, cpu_start, pcie_start);
+ 
+ 		if (n > pcie->cfg->num_inbound_wins)
+@@ -929,11 +935,11 @@
+ 	}
+ 
+ 	/*
+-	 * 7712 and newer chips do not have an internal memory mapping system
++	 * 7712, 4908 and newer chips do not have an internal memory mapping system
+ 	 * that enables multiple memory controllers.  As such, it can return
+ 	 * now w/o doing special configuration.
+ 	 */
+-	if (pcie->cfg->soc_base == BCM7712)
++	if (brcm_pcie_ubus_inbound(pcie))
+ 		return n;
+ 
+ 	ret = of_property_read_variable_u64_array(pcie->np, "brcm,scb-sizes", pcie->memc_size, 1,
+@@ -1053,10 +1059,10 @@
+ 		/*
+ 		 * Most STB chips:
+ 		 *     Do nothing.
+-		 * 7712:
++		 * 7712 and 4908:
+ 		 *     All of their BARs need to be set.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (brcm_pcie_ubus_inbound(pcie)) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;

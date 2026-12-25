@@ -26,6 +26,11 @@ define Package/bcm63xx-cfe/description
   CFE RAM binaries for bcm63xx.
 endef
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(if $(wildcard ./files),$(CP) ./files/. $(PKG_BUILD_DIR)/)
+endef
+
 define Build/Compile
 	true
 endef

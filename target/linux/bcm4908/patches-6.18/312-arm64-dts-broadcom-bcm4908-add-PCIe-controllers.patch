@@ -1,0 +1,94 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] arm64: dts: broadcom: bcm4908: add PCIe controllers
+
+BCM4908 has PCIe controllers at 0x80040000 and 0x80050000 on the SoC
+bus, each with its PMB power domain and a PERST line in the misc reset
+controller. Their outbound windows sit at 0xc0000000 and 0xd0000000,
+which the SoC bus maps beside its registers. Each controller gathers
+INTA to INTD and its MSIs into one interrupt, so every pin and the
+built-in MSI controller name that one GIC line. The MSI handler is
+chained to that line, so while MSI is on a device without MSI cannot
+request its INTx; the radios on these boards use MSI. Boards enable the
+ones they wire.
+
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908.dtsi
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908.dtsi
+@@ -130,7 +130,8 @@
+ 		compatible = "simple-bus";
+ 		#address-cells = <1>;
+ 		#size-cells = <1>;
+-		ranges = <0x00 0x00 0x80000000 0x281000>;
++		ranges = <0x00 0x00 0x80000000 0x281000>,
++			 <0xc0000000 0x00 0xc0000000 0x20000000>;
+ 
+ 		enet: ethernet@2000 {
+ 			compatible = "brcm,bcm4908-enet";
+@@ -216,6 +217,58 @@
+ 			};
+ 		};
+ 
++		pcie0: pcie@40000 {
++			compatible = "brcm,bcm4908-pcie";
++			reg = <0x40000 0xa000>;
++			ranges = <0x02000000 0x00 0xc0000000 0xc0000000 0x00 0x10000000>;
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			#interrupt-cells = <1>;
++			interrupts = <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "pcie", "msi";
++			interrupt-map-mask = <0 0 0 7>;
++			interrupt-map = <0 0 0 1 &gic GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 2 &gic GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 3 &gic GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 4 &gic GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++			msi-controller;
++			msi-parent = <&pcie0>;
++			power-domains = <&pmb BCM_PMB_PCIE0>;
++			resets = <&pcie_reset 0>;
++			reset-names = "perst";
++			bus-range = <0x00 0xff>;
++			linux,pci-domain = <0>;
++			status = "disabled";
++		};
++
++		pcie1: pcie@50000 {
++			compatible = "brcm,bcm4908-pcie";
++			reg = <0x50000 0xa000>;
++			ranges = <0x02000000 0x00 0xd0000000 0xd0000000 0x00 0x10000000>;
++			device_type = "pci";
++			#address-cells = <3>;
++			#size-cells = <2>;
++			#interrupt-cells = <1>;
++			interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "pcie", "msi";
++			interrupt-map-mask = <0 0 0 7>;
++			interrupt-map = <0 0 0 1 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 2 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 3 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++					<0 0 0 4 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++			msi-controller;
++			msi-parent = <&pcie1>;
++			power-domains = <&pmb BCM_PMB_PCIE1>;
++			resets = <&pcie_reset 1>;
++			reset-names = "perst";
++			bus-range = <0x00 0xff>;
++			linux,pci-domain = <1>;
++			status = "disabled";
++		};
++
+ 		bus@80000 {
+ 			compatible = "simple-bus";
+ 			#size-cells = <1>;
+@@ -727,7 +780,7 @@
+ 			#size-cells = <1>;
+ 			ranges = <0x00 0x2600 0xe4>;
+ 
+-			reset-controller@2644 {
++			pcie_reset: reset-controller@2644 {
+ 				compatible = "brcm,bcm4908-misc-pcie-reset";
+ 				reg = <0x44 0x04>;
+ 				#reset-cells = <1>;

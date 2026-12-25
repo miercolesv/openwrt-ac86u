@@ -1,0 +1,116 @@
+From: Daaboulex <39669593+Daaboulex@users.noreply.github.com>
+Subject: [PATCH] thermal: broadcom: add a BCM4908 thermal sensor driver
+
+The sensor's reading is the low 10 bits of the first register of the
+CPU cluster's thermal throttle unit, therm_throttle_temp at 0x810621a0
+in Broadcom's register map. Broadcom's GPL thermal driver in vendor
+firmware for these SoCs reads those bits and converts them to
+millidegrees Celsius as (4133500 - 4906 * raw) / 10. Register it as a
+thermal zone sensor with the same conversion, and add the zone to hwmon
+as the other Broadcom thermal drivers do.
+
+Nothing in Broadcom's sources gives the register a valid flag: on the
+unit bits 10 to 30 read zero and bit 31 reads one in every sample, and
+the vendor driver masks them off, so the driver does too.
+
+---
+--- a/drivers/thermal/broadcom/Kconfig
++++ b/drivers/thermal/broadcom/Kconfig
+@@ -14,6 +14,17 @@ config BCM2835_THERMAL
+ 	help
+ 	  Support for thermal sensors on Broadcom bcm2835 SoCs.
+ 
++config BCM4908_THERMAL
++	tristate "Thermal sensor on BCM4908 family SoCs"
++	depends on ARCH_BCMBCA || COMPILE_TEST
++	depends on HAS_IOMEM
++	depends on THERMAL_OF
++	help
++	  Support for the temperature sensor of the CPU cluster in Broadcom
++	  BCM4908 family SoCs. The driver registers it as a thermal zone
++	  sensor, which THERMAL_HWMON also shows as a hwmon device, so the
++	  CPU temperature can be read from either.
++
+ config BRCMSTB_THERMAL
+ 	tristate "Broadcom STB AVS TMON thermal driver"
+ 	depends on ARCH_BRCMSTB || COMPILE_TEST
+--- a/drivers/thermal/broadcom/Makefile
++++ b/drivers/thermal/broadcom/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_BCM2711_THERMAL)		+= bcm2711_thermal.o
+ obj-$(CONFIG_BCM2835_THERMAL)		+= bcm2835_thermal.o
++obj-$(CONFIG_BCM4908_THERMAL)		+= bcm4908_thermal.o
+ obj-$(CONFIG_BRCMSTB_THERMAL)		+= brcmstb_thermal.o
+ obj-$(CONFIG_BCM_NS_THERMAL)		+= ns-thermal.o
+ obj-$(CONFIG_BCM_SR_THERMAL)		+= sr-thermal.o
+--- /dev/null
++++ b/drivers/thermal/broadcom/bcm4908_thermal.c
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#include "../thermal_hwmon.h"
++
++#define BCM4908_THERMAL_RAW		GENMASK(9, 0)
++#define BCM4908_THERMAL_OFFSET_DECI_MC	4133500
++#define BCM4908_THERMAL_SLOPE_DECI_MC	4906
++
++static int bcm4908_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	void __iomem *reg = thermal_zone_device_priv(tz);
++	int raw = FIELD_GET(BCM4908_THERMAL_RAW, readl(reg));
++
++	*temp = (BCM4908_THERMAL_OFFSET_DECI_MC - BCM4908_THERMAL_SLOPE_DECI_MC * raw) / 10;
++	return 0;
++}
++
++static const struct thermal_zone_device_ops bcm4908_thermal_ops = {
++	.get_temp = bcm4908_thermal_get_temp,
++};
++
++static int bcm4908_thermal_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct thermal_zone_device *tz;
++	void __iomem *reg;
++
++	reg = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(reg))
++		return PTR_ERR(reg);
++
++	tz = devm_thermal_of_zone_register(dev, 0, reg, &bcm4908_thermal_ops);
++	if (IS_ERR(tz))
++		return dev_err_probe(dev, PTR_ERR(tz), "failed to register the thermal zone\n");
++
++	if (devm_thermal_add_hwmon_sysfs(dev, tz))
++		dev_warn(dev, "failed to add hwmon sysfs attributes\n");
++
++	return 0;
++}
++
++static const struct of_device_id bcm4908_thermal_of_match[] = {
++	{ .compatible = "brcm,bcm4908-thermal" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bcm4908_thermal_of_match);
++
++static struct platform_driver bcm4908_thermal_driver = {
++	.probe = bcm4908_thermal_probe,
++	.driver = {
++		.name = "bcm4908-thermal",
++		.of_match_table = bcm4908_thermal_of_match,
++	},
++};
++module_platform_driver(bcm4908_thermal_driver);
++
++MODULE_DESCRIPTION("Broadcom BCM4908 thermal sensor driver");
++MODULE_LICENSE("GPL");
