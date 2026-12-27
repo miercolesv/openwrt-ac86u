@@ -29,6 +29,12 @@ struct flow_spec {
 	u32 old_src, old_dst, new_src, new_dst;
 	u16 old_sport, old_dport, new_sport, new_dport;
 	u8 dst_mac[6], src_mac[6];
+	bool no_in_brcm_tag;
+	bool to_wifi;
+	u8 wifi_radio;
+	u8 wifi_ifidx;
+	u8 wifi_prio;
+	u16 wifi_flow_ring_id;
 };
 
 static const struct flow_spec flow_specs[] = {
@@ -100,7 +106,7 @@ static u16 flow_build(const struct flow_spec *s, u32 handle, u32 key_w[4], u32 c
 {
 	u8 key_b[16] = {}, ctx_b[64] = {}, old_t[12], new_t[12];
 	u16 ip_delta, l4_delta, slot;
-	unsigned int i, c = 16;
+	unsigned int i, c = 16, l3_off = s->to_wifi ? 14U : 0U;
 
 	key_b[0] = 0x80;
 	key_b[3] = s->proto;
@@ -122,41 +128,79 @@ static u16 flow_build(const struct flow_spec *s, u32 handle, u32 key_w[4], u32 c
 	ip_delta = (0x100U + delta_fold(old_t, new_t, 8)) % 65535U;
 	l4_delta = delta_fold(old_t, new_t, 12);
 
-	/* word 0..1 = 0 (pkts/bytes), word 2 = routed | MTU 1500, word 3 = class 4 | vport */
+	/* word 0..1 = 0 (pkts/bytes), word 2 = routed | MTU 1500, word 3 = wired vport or DHD Wi-Fi */
 	put_be32(ctx_b + 8, (1U << 29) | (1500U << 16));
-	put_be32(ctx_b + 12, (4U << 18) | ((u32)s->vport << 8));
+	if (s->to_wifi)
+		put_be32(ctx_b + 12,
+			 (3U << 21) |
+			 ((u32)(s->wifi_prio & 0xfU) << 26) |
+			 ((u32)(s->wifi_radio & 3U) << 14) |
+			 ((u32)(s->wifi_ifidx & 0xfU) << 10) |
+			 (s->wifi_flow_ring_id & 0x3ffU));
+	else
+		put_be32(ctx_b + 12, (4U << 18) | ((u32)s->vport << 8));
 	memset(ctx_b + 16, 0xff, 48);
 
-	put_be16(ctx_b + c, s->to_wan ? 0x2809U : 0x1889U);
-	c += 2;
-	memcpy(ctx_b + c, s->dst_mac, 6);
-	c += 6;
-	memcpy(ctx_b + c, s->src_mac, 6);
-	c += 6;
-	put_be16(ctx_b + c, 0x2000U);
-	c += 2;
-	put_be16(ctx_b + c, (u16)(1U << s->dst_sw_port));
-	c += 2;
-	put_be16(ctx_b + c, 0x0800U);
-	c += 2;
-	put_be16(ctx_b + c, 0xb100U);
+	if (s->to_wifi) {
+		/*
+		 * DHD_TX_POST_FAST_A (fw_A 0x0c37..0x0c42) reads tx_msghdr.txhdr[0..13]
+		 * from private SRAM [R9 + 0..13] (R9 == R10, the 18-byte headroom before
+		 * [R10 + 0x12]) and DMAs payload from DDR + 14. Push 18 B with toDdr=0
+		 * (0x1247) to write the new 14 B Ethernet header into [R10 + 0..13], then
+		 * pull 18 B back to [R10 + 0x12] (0x2240). Because R17 remains at L2 start
+		 * (not advanced by a toDdr=1 L2 command), L3/L4 offsets below add +14.
+		 */
+		put_be16(ctx_b + c, 0x1247U);
+		c += 2;
+		memcpy(ctx_b + c, s->dst_mac, 6);
+		c += 6;
+		memcpy(ctx_b + c, s->src_mac, 6);
+		c += 6;
+		put_be16(ctx_b + c, 0x0800U);
+		c += 2;
+		put_be16(ctx_b + c, 0x2240U);
+		c += 2;
+	} else {
+		put_be16(ctx_b + c, (s->to_wan && !s->no_in_brcm_tag) ? 0x2809U : 0x1889U);
+		c += 2;
+		memcpy(ctx_b + c, s->dst_mac, 6);
+		c += 6;
+		memcpy(ctx_b + c, s->src_mac, 6);
+		c += 6;
+		put_be16(ctx_b + c, 0x2000U);
+		c += 2;
+		put_be16(ctx_b + c, (u16)(1U << s->dst_sw_port));
+		c += 2;
+		put_be16(ctx_b + c, 0x0800U);
+		c += 2;
+	}
+	put_be16(ctx_b + c, (u16)(0xb000U | ((8U + l3_off) << 5)));
 	c += 2;
 	if (s->to_wan) {
-		put_be16(ctx_b + c, 0x5183U);
+		put_be16(ctx_b + c, (u16)(0x5000U | ((12U + l3_off) << 5) | 3U));
 		c += 2;
+		if (c & 3U) {
+			put_be16(ctx_b + c, 0x0000U);
+			c += 2;
+		}
 		memcpy(ctx_b + c, new_t, 12);
 		c += 12;
 	} else {
-		put_be16(ctx_b + c, 0x5202U);
+		put_be16(ctx_b + c, (u16)(0x5000U | ((16U + l3_off) << 5) | 2U));
 		c += 2;
+		if (c & 3U) {
+			put_be16(ctx_b + c, 0x0000U);
+			c += 2;
+		}
 		memcpy(ctx_b + c, new_t + 4, 8);
 		c += 8;
 	}
-	put_be16(ctx_b + c, 0xc140U);
+	put_be16(ctx_b + c, (u16)(0xc000U | ((10U + l3_off) << 5)));
 	c += 2;
 	put_be16(ctx_b + c, ip_delta);
 	c += 2;
-	put_be16(ctx_b + c, s->proto == 6 ? 0xc480U : 0xd340U);
+	put_be16(ctx_b + c, s->proto == 6 ? (u16)(0xc000U | ((36U + l3_off) << 5))
+					  : (u16)(0xd000U | ((26U + l3_off) << 5)));
 	c += 2;
 	put_be16(ctx_b + c, l4_delta);
 	c += 2;

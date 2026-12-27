@@ -2,22 +2,23 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=ac86u-runner-nat
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0
 
 include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/ac86u-runner-nat
   SUBMENU:=Network Support
-  TITLE:=RT-AC86U live IPv4 hardware NAT offload (Runner)
-  DEPENDS:=@TARGET_bcm4908 +kmod-nf-conntrack +kmod-nf-nat +ac86u-runner-nat-firmware
+  TITLE:=RT-AC86U hardware NAT offload (Runner)
+  DEPENDS:=@TARGET_bcm4908 +kmod-nft-offload +ac86u-runner-nat-firmware
   FILES:=$(PKG_BUILD_DIR)/ac86u_runner_nat.ko
 endef
 
 define KernelPackage/ac86u-runner-nat/description
-  Live IPv4 TCP/UDP hardware NAT offload for the ASUS RT-AC86U using Starfighter 2
-  CFP steering and Runner EMAC 1 (switch port 5, 2 Gbit/s) while Linux keeps port 8.
-  Not auto-loaded: /etc/init.d/runner-nat starts it once per boot via UCI.
+  Hardware IPv4 TCP/UDP flowtable offload for the ASUS RT-AC86U using the
+  Broadcom Runner packet engine, Starfighter 2 CFP steering (port 5, 2 Gbit/s),
+  and direct PCIe DHD offload for both BCM4366c0 Wi-Fi radios. Integrates with
+  OpenWrt firewall4 / nftables hardware flow offloading (flow_offloading_hw).
 endef
 
 define KernelPackage/ac86u-runner-nat/conffiles
@@ -25,10 +26,9 @@ define KernelPackage/ac86u-runner-nat/conffiles
 endef
 
 define KernelPackage/ac86u-runner-nat/install
-	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d
 	$(INSTALL_CONF) ./files/runner_nat.config $(1)/etc/config/runner_nat
 	$(INSTALL_BIN) ./files/runner-nat.init $(1)/etc/init.d/runner-nat
-	$(INSTALL_DATA) ./files/90-flow-offloading $(1)/etc/uci-defaults/90-flow-offloading
 endef
 
 define Package/ac86u-runner-nat-firmware
