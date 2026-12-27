@@ -1,6 +1,6 @@
 # Flow offloading default for a new or reset router. A choice already made stays as it is.
 # When hardware NAT (runner-nat) is installed and enabled, keep software flow offloading off
-# so established wired flows reach ac86u_runner_nat. Traffic shaping (SQM) does not see offloaded traffic.
+# so established flows reach ac86u_runner_nat. Traffic shaping (SQM) does not see offloaded traffic.
 [ -n "$(uci -q get firewall.@defaults[0].flow_offloading)" ] || {
 	if [ -e /etc/init.d/runner-nat ] && [ "$(uci -q get runner_nat.main.enabled)" != "0" ]; then
 		uci -q set firewall.@defaults[0].flow_offloading=0

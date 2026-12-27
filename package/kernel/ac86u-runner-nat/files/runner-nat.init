@@ -5,7 +5,9 @@
 # after they have run once), so start() runs at most once per boot and stop() is
 # intentionally non-destructive. Change settings in /etc/config/runner_nat and reboot.
 
-START=19
+# brcmfmac acquires the Runner hooks at PCIe probe. Register them before
+# /etc/init.d/boot runs kmodloader at S10. Keep normal radio autoloading.
+START=09
 STOP=90
 
 MARKER=/tmp/runner-nat.started
@@ -15,7 +17,7 @@ PARAMS=/sys/module/ac86u_runner_nat/parameters
 say() { logger -t runner-nat -p "daemon.$1" "$2"; }
 
 start() {
-	local enabled sw_offload max_flows idle_sec p5_pause f
+	local enabled sw_offload max_flows idle_sec p5_pause dhd_radio_mask f
 
 	if [ -e "$MARKER" ]; then
 		say notice "already attempted this boot (reboot required to restart Runner)"
@@ -44,26 +46,42 @@ start() {
 	max_flows="$(uci -q get runner_nat.main.max_flows)"
 	idle_sec="$(uci -q get runner_nat.main.idle_sec)"
 	p5_pause="$(uci -q get runner_nat.main.p5_pause)"
+	dhd_radio_mask="$(uci -q get runner_nat.main.dhd_radio_mask)"
 	max_flows="${max_flows:-64}"
 	idle_sec="${idle_sec:-30}"
 	p5_pause="${p5_pause:-1}"
+	dhd_radio_mask="${dhd_radio_mask:-3}"
+	case "$dhd_radio_mask" in
+		0|1|2|3) ;;
+		*)
+			say warning "invalid dhd_radio_mask, using wired NAT only"
+			dhd_radio_mask=0
+			;;
+	esac
+	if [ "$dhd_radio_mask" != 0 ] && [ -d /sys/module/brcmfmac ]; then
+		say warning "brcmfmac already loaded, using wired NAT only"
+		dhd_radio_mask=0
+	fi
 
 	# Mark before starting so a failed attempt is never retried in the same boot.
-	: > "$MARKER"
+	mkdir "$MARKER" || return 0
 
-	if [ ! -d "$PARAMS" ]; then
-		if ! modprobe ac86u_runner_nat max_flows="$max_flows" idle_sec="$idle_sec" p5_pause="$p5_pause"; then
-			say err "modprobe ac86u_runner_nat failed; leaving traffic on CPU"
-			return 0
-		fi
-	else
-		echo "$max_flows" > "$PARAMS/max_flows" 2>/dev/null || true
-		echo "$idle_sec" > "$PARAMS/idle_sec" 2>/dev/null || true
-		echo "$p5_pause" > "$PARAMS/p5_pause" 2>/dev/null || true
+	if [ ! -d "$PARAMS" ] && ! modprobe ac86u_runner_nat; then
+		say err "modprobe ac86u_runner_nat failed, leaving traffic on CPU"
+		return 0
+	fi
+
+	# Apply the same settings for new and preloaded modules before enable.
+	if ! echo "$max_flows" > "$PARAMS/max_flows" ||
+	   ! echo "$idle_sec" > "$PARAMS/idle_sec" ||
+	   ! echo "$p5_pause" > "$PARAMS/p5_pause" ||
+	   ! echo "$dhd_radio_mask" > "$PARAMS/dhd_radio_mask"; then
+		say err "could not configure Runner, skipping enable"
+		return 0
 	fi
 
 	if echo 1 > "$PARAMS/enable"; then
-		say notice "started (max_flows=$max_flows idle_sec=$idle_sec p5_pause=$p5_pause)"
+		say notice "started (max_flows=$max_flows idle_sec=$idle_sec p5_pause=$p5_pause dhd_radio_mask=$dhd_radio_mask)"
 	else
 		say err "enable failed; leaving traffic on CPU (reboot before retrying)"
 	fi

@@ -4,17 +4,12 @@
  *
  * Uses switch port 5 (2 Gbit/s <-> Runner EMAC 1) as the sole Runner port while
  * leaving switch port 8 (Linux GMAC eth0) and user ports 0..3, 7 under Linux
- * control. Starfighter 2 CFP 5-tuple TCAM rules steer only established,
- * offloaded wired LAN<->WAN IPv4 TCP/UDP flows to port 5; everything else
- * (ARP, IPv6, Wi-Fi, new connections, non-offloaded flows) stays on port 8.
+ * control. Starfighter 2 CFP steers established IPv4 TCP/UDP flows from
+ * the switch to port 5. Selected Wi-Fi radios exchange frames directly
+ * with Runner over PCIe. Linux handles new and ineligible flows.
  *
- *   insmod ac86u_runner_nat.ko [dry_run=0|1] [max_flows=64] [idle_sec=30]
- *   cat PROGRAMS STATE >/sys/module/ac86u_runner_nat/programs
- *   echo 1 >/sys/module/ac86u_runner_nat/parameters/enable
- *   cat /sys/module/ac86u_runner_nat/parameters/stats
- *   cat /sys/module/ac86u_runner_nat/parameters/flows
- *   echo 0 >/sys/module/ac86u_runner_nat/parameters/enable
- *   rmmod ac86u_runner_nat
+ * The runner-nat service loads this module and enables it before the
+ * radios probe. The module requests its firmware from ac86u-runner/.
  *
  * Never touches EMAC 0/2/3, switch port 8, or CFP entry 0.
  * Restores all SF2/CFP/PBVLAN/Runner/FPM registers on stop or unload.
@@ -32,6 +27,7 @@
 #include "predictions.h"
 
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/hrtimer.h>
@@ -58,6 +54,10 @@
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_l4proto.h>
+#if IS_ENABLED(CONFIG_BCM4908_RUNNER_DHD)
+#include <linux/bcm4908_runner_dhd.h>
+#include <linux/pci.h>
+#endif
 
 #define PROGRAMS	4
 #define COMMANDS	20
@@ -93,6 +93,50 @@
 #define HOST_BUFFER	2048U
 #define HOST_END	(HOST_BUFFERS + RING_ENTRIES * HOST_BUFFER)
 #define RING_PLACE	0x07504U
+
+#define DHD_MAX_RADIOS		2U
+#define DHD_MAX_IFACES		8U
+#define DHD_MAX_FLOWRINGS	512U
+#define DHD_FLOW_RING_IDSTART	2U
+#define DHD_POOL_OFF		0x80000U	/* 1 MiB ring pool (512 KiB/radio: 0x80000..0x180000) */
+#define DHD_RADIO_SLICE		0x80000U
+#define DHD_RADIO_PAGES		(DHD_RADIO_SLICE / PAGE_SIZE)
+#define DHD_TX_BUF_OFF		0x180000U	/* 512 KiB CPU_TX bounce pool (0x180000..0x200000) */
+#define DHD_TX_SLOTS		256U
+#define DHD_TX_SLOT_SIZE	2048U
+#define DHD_TX_HEADROOM		32U		/* headroom before Ethernet hdr for Runner add_llcsnap */
+#define DHD_TX_MAX_FRAME	2000U
+#define DHD_TX_MGMT_PAGES	3U		/* 12 KiB: covers up to 514 * 16 B entries */
+#define DHD_CPL_RING_ENTRIES	512U		/* 512 * 8 B = 4 KiB = 1 page */
+#define DHD_CPL_RING_DESC_BASE	0x1aa40U	/* 16 B per radio */
+#define DHD_CPU_TX_QUEUE_BASE	0x1ad00U	/* 16 * 8 B = 128 B (pico_0 CPU_TX_DS_PICO) */
+#define DHD_CPU_TX_READ_PTR	0x4647aU	/* u8 read index 0..15 updated by pico_0 */
+#define DHD_RX_POST_ITEMS	1024U
+#define DHD_RX_PREFILL		1023U
+#define DHD_RX_HEADROOM_OFF	0x94U		/* (128 + 21) & ~3 */
+#define DHD_COMMON_A_BASE	0x031c0U	/* 16 B per radio */
+#define DHD_FLRING_LKP_DS	0x03780U	/* 16 * 2 B */
+#define DHD_TX_POST_THRESH	0x037e0U	/* LE u32 = 16 -> BE16 thresh=0x1000, count=0 */
+#define DHD_DS_TX_POST_BUF	0x1acc0U
+#define DHD_COMMON_B_BASE	0x46200U	/* 64 B per radio */
+#define DHD_FLRING_LKP_US	0x46840U	/* 16 * 2 B */
+#define DHD_FLRING_DROPS	0x1ae40U	/* 5 * 4 B */
+#define DHD_RX_POST_BUF_BASE	0x5a300U	/* 32 B per radio */
+#define DHD_US_TX_POST_BUF	0x5a5c0U
+#define FPM_FREE_TOKEN		0x200U
+#define FPM_POOL1_ALLOC_MAX	0x600U
+#define DHD_RPORT_WIFI		13U
+
+#define PCIE0_BASE		0x80040000U
+#define PCIE1_BASE		0x80050000U
+#define PCIE_MISC_OFF		0x4000U
+#define PCIE_RC_BAR1_LO		0x2cU
+#define PCIE_RC_BAR2_LO		0x34U
+#define PCIE_RC_BAR2_HI		0x38U
+#define PCIE_UBUS_BAR2_LO	0xb4U
+#define PCIE_UBUS_BAR2_HI	0xb8U
+#define PCIE_BAR2_UBUS_CFG	0x8000000bU	/* 0x80000000, 64 MiB */
+#define PCIE_BAR2_UBUS_REMAP	0x80000001U	/* 0x80000000 | ACCESS_EN */
 
 #define EMAC1_MAC	0xd5008U
 #define EMAC1_CNTRS	0xda400U
@@ -153,6 +197,10 @@ static unsigned int idle_sec = 30;
 module_param(idle_sec, uint, 0600);
 MODULE_PARM_DESC(idle_sec, "Idle timeout in seconds for offloaded flows (5..3600)");
 
+static unsigned int dhd_radio_mask;
+module_param(dhd_radio_mask, uint, 0600);
+MODULE_PARM_DESC(dhd_radio_mask, "Bitmask of PCIe radios for Runner DHD Wi-Fi offload (bit0=pcie0/2.4G, bit1=pcie1/5G)");
+
 static const u32 rings[PROGRAMS] = { 0x1ac00, 0x1ad00, 0x5ac00, 0 };
 
 static const u32 moved[] = {
@@ -190,11 +238,15 @@ static const struct { u16 at; u32 was, is; } without_switch[] = {
 	{ 0x14a, 0xc20298c2, NOTHING },
 };
 
-/* Ignore IP TOS/ECN mismatch after NATC hit (macOS sends ECT(0) tos=0x02 on TCP data
- * and tos=0x00 on pure ACKs on the same flow; preserve the original TOS/ECN byte on the wire). */
-static const struct { u8 core; u16 at; u32 was, is; } ignore_tos[] = {
-	{ 0, 0x341, 0x8405e0f0, 0x8405e170 }, /* fw_A (main_0, WAN RX): cmp R23, R15 -> cmp R23, R23 */
-	{ 3, 0x241, 0x8405a0d0, 0x8405a160 }, /* fw_D (pico_1, LAN RX): cmp R22, R13 -> cmp R22, R22 */
+/*
+ * Apply only to the verified firmware. Preserve wire ECN bits when the
+ * TOS differs between data and ACKs on one connection. Include the
+ * radio in the SSID of Wi-Fi frames delivered to Linux.
+ */
+static const struct { u8 core; u16 at; u32 was, is; } fw_patches[] = {
+	{ 0, 0x341, 0x8405e0f0, 0x8405e170 }, /* WAN RX */
+	{ 3, 0x241, 0x8405a0d0, 0x8405a160 }, /* LAN RX */
+	{ 3, 0x597, NOTHING,    0xa5438430 }, /* DHD RX */
 };
 
 /* Runner words after cores start: port 7 as WAN (0x5a890 = 0x700), vports 2 and 5 -> EMAC 1 */
@@ -216,9 +268,16 @@ static const struct { u32 offset, value; } after_start[] = {
 struct nat_flow_entry {
 	bool active;
 	bool closing;
+	bool is_wifi;
+	bool has_rev;
+	bool has_cfp;
+	bool has_rev_cfp;
 	struct nf_conn *ct;
 	u8 proto;
 	u8 lan_sw_port;
+	u8 wifi_radio;
+	u8 wifi_ifidx;
+	u16 wifi_flow_ring_id;
 	u32 lan_ip, ext_ip, wan_ip;
 	u16 lan_port, ext_port, wan_port;
 	u16 fwd_slot, rev_slot;
@@ -235,13 +294,61 @@ struct nat_flow_entry {
 
 struct nat_add_req {
 	struct nf_conn *ct;
+	bool is_wifi;
 	u8 proto;
 	u8 lan_sw_port;
+	u8 wifi_radio;
+	u8 wifi_ifidx;
 	u32 lan_ip, ext_ip, wan_ip;
 	u16 lan_port, ext_port, wan_port;
 	u8 lan_dst_mac[ETH_ALEN], lan_src_mac[ETH_ALEN];
 	u8 wan_dst_mac[ETH_ALEN], wan_src_mac[ETH_ALEN];
 };
+
+struct dhd_tx_flowring {
+	bool active;
+	bool disable_failed;
+	u8 ifidx;
+	u8 prio;
+	u8 da[ETH_ALEN];
+	u16 flow_ring_id;
+	dma_addr_t ring_phys;
+	u16 items;
+};
+
+struct dhd_radio_state {
+	void *pdev;
+	bool attached;
+	bool bar2_programmed;
+	u32 was_bar2_lo, was_bar2_hi, was_remap_lo, was_remap_hi;
+	DECLARE_BITMAP(pool_bitmap, DHD_RADIO_PAGES);
+	unsigned int alloc_count;
+	u32 dongle_wakeup_reg;
+	u32 r2d_wr_arr_phys, r2d_rd_arr_phys;
+	u32 d2r_wr_arr_phys, d2r_rd_arr_phys;
+	void *r2d_wr_arr_virt, *r2d_rd_arr_virt;
+	u32 rx_post_phys, rx_cpl_phys, tx_cpl_phys;
+	void *rx_post_virt;
+	void *tx_mgmt_virt;
+	dma_addr_t tx_mgmt_phys;
+	void *cpl_ring_virt;
+	dma_addr_t cpl_ring_phys;
+	u32 cpl_rd_idx;
+	struct dhd_tx_flowring *flowrings;
+	unsigned int active_flowrings;
+	struct net_device __rcu *ifaces[DHD_MAX_IFACES];
+};
+
+static struct dhd_radio_state dhd_radios[DHD_MAX_RADIOS];
+static unsigned int dhd_attached_count;
+static DECLARE_BITMAP(dhd_tx_slot_used, DHD_TX_SLOTS);
+static u8 dhd_cpu_tx_wr_idx;
+#if IS_ENABLED(CONFIG_BCM4908_RUNNER_DHD)
+static DEFINE_SPINLOCK(dhd_pool_lock);
+static DEFINE_SPINLOCK(dhd_tx_lock);
+static u8 dhd_tx_slot_radio[DHD_TX_SLOTS];
+static bool dhd_ops_registered;
+#endif
 
 struct sf2_port_mib {
 	u32 tx_ucast, tx_drop, tx_indisc, tx_pause;
@@ -339,6 +446,15 @@ static atomic64_t stat_punt_r43 = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_other = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_wan = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_lan = ATOMIC64_INIT(0);
+static atomic64_t stat_punt_wifi = ATOMIC64_INIT(0);
+static atomic64_t stat_wifi_added = ATOMIC64_INIT(0);
+static atomic64_t stat_wifi_rev_added = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_tx_xmit = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_tx_cpl = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_bad_cpl = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_disable_fail = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_slot_busy = ATOMIC64_INIT(0);
+static atomic64_t stat_dhd_queue_busy = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_tcp_finrst = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_tcp_ack = ATOMIC64_INIT(0);
 static atomic64_t stat_punt_tcp_pshack = ATOMIC64_INIT(0);
@@ -347,6 +463,8 @@ static u32 last_punt_reason, last_punt_rport, last_punt_len;
 static u8 last_punt_proto, last_punt_tcp_flags;
 static u32 last_punt_sip, last_punt_dip;
 static u16 last_punt_sport, last_punt_dport;
+static u32 last_wifi_w0, last_wifi_w1;
+static u16 last_wifi_eth;
 static u64 emac1_rx_base, emac1_tx_base, emac1_rx_good_base, emac1_tx_good_base;
 
 struct punt_sample {
@@ -697,12 +815,12 @@ static int load_program(unsigned int core)
 				err = -EINVAL;
 			w = without_switch[n].is;
 		}
-		for (n = 0; n < ARRAY_SIZE(ignore_tos); n++) {
-			if (core != ignore_tos[n].core || i != ignore_tos[n].at)
+		for (n = 0; n < ARRAY_SIZE(fw_patches); n++) {
+			if (core != fw_patches[n].core || i != fw_patches[n].at)
 				continue;
-			if (w != ignore_tos[n].was)
+			if (w != fw_patches[n].was)
 				err = -EINVAL;
-			w = ignore_tos[n].is;
+			w = fw_patches[n].is;
 		}
 		writel(swab32(w), p + i * 4);
 		if (readl(p + i * 4) != swab32(w))
@@ -1194,6 +1312,24 @@ static void natc_flow_del(u16 slot, const u32 key_w[4])
 	dma_wmb();
 }
 
+static bool dhd_match_netdev(const struct net_device *dev, u8 *radio_out, u8 *ifidx_out)
+{
+	unsigned int r, f;
+
+	for (r = 0; r < DHD_MAX_RADIOS; r++) {
+		if (!READ_ONCE(dhd_radios[r].attached))
+			continue;
+		for (f = 0; f < DHD_MAX_IFACES; f++) {
+			if (rcu_dereference(dhd_radios[r].ifaces[f]) == dev) {
+				*radio_out = (u8)r;
+				*ifidx_out = (u8)f;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void nat_teardown_slot(unsigned int idx, bool is_fin, bool is_idle)
 {
 	struct nat_flow_entry *e = &flow_table[idx];
@@ -1202,6 +1338,7 @@ static void nat_teardown_slot(unsigned int idx, bool is_fin, bool is_idle)
 	u16 fwd_s, rev_s;
 	u32 fwd_k[4], rev_k[4];
 	unsigned int r_fwd, r_rev;
+	bool has_rev, has_cfp, has_rev_cfp;
 	u8 proto;
 
 	if (!e->active)
@@ -1210,6 +1347,9 @@ static void nat_teardown_slot(unsigned int idx, bool is_fin, bool is_idle)
 	lan_p = e->lan_sw_port;
 	fwd_s = e->fwd_slot;
 	rev_s = e->rev_slot;
+	has_rev = e->has_rev;
+	has_cfp = e->has_cfp;
+	has_rev_cfp = e->has_rev_cfp;
 	memcpy(fwd_k, e->fwd_key, sizeof(fwd_k));
 	memcpy(rev_k, e->rev_key, sizeof(rev_k));
 	r_fwd = e->r_fwd;
@@ -1217,20 +1357,25 @@ static void nat_teardown_slot(unsigned int idx, bool is_fin, bool is_idle)
 	proto = e->proto;
 
 	/* Delete CFP rules first so no new frames enter EMAC 1 for this flow */
-	if (sf2_state.cfp_open) {
-		(void)cfp_rule_del(sf2_state.cfp, r_fwd);
-		(void)cfp_rule_del(sf2_state.cfp, r_rev);
-		if (lan_p < ARRAY_SIZE(cfp_port_refs) && cfp_port_refs[lan_p])
-			cfp_port_refs[lan_p]--;
-		if (cfp_port_refs[7])
-			cfp_port_refs[7]--;
+	if ((has_cfp || has_rev_cfp) && sf2_state.cfp_open) {
+		if (has_cfp) {
+			(void)cfp_rule_del(sf2_state.cfp, r_fwd);
+			if (lan_p < ARRAY_SIZE(cfp_port_refs) && cfp_port_refs[lan_p])
+				cfp_port_refs[lan_p]--;
+		}
+		if (has_rev_cfp) {
+			(void)cfp_rule_del(sf2_state.cfp, r_rev);
+			if (cfp_port_refs[7])
+				cfp_port_refs[7]--;
+		}
 		cfp_update_ctl();
 	}
 	usleep_range(100, 200);
 
-	/* Evict both NATC entries */
+	/* Evict NATC entries */
 	natc_flow_del(fwd_s, fwd_k);
-	natc_flow_del(rev_s, rev_k);
+	if (has_rev)
+		natc_flow_del(rev_s, rev_k);
 
 	/* Match nf_flow_table TCP fixup so Linux resumes tracking cleanly */
 	if (proto == IPPROTO_TCP && ct) {
@@ -1257,6 +1402,882 @@ static void nat_teardown_slot(unsigned int idx, bool is_fin, bool is_idle)
 		atomic64_inc(&stat_total_idle);
 }
 
+#if IS_ENABLED(CONFIG_BCM4908_RUNNER_DHD)
+static void *dhd_pool_alloc_pages_locked(u32 radio, u32 npages, dma_addr_t *phys_out)
+{
+	struct dhd_radio_state *r = &dhd_radios[radio];
+	unsigned long page_idx;
+	u32 off;
+	void *ptr;
+
+	if (!npages || npages > DHD_RADIO_PAGES || !ram_reserved || !rsvd_base)
+		return NULL;
+	page_idx = bitmap_find_next_zero_area(r->pool_bitmap, DHD_RADIO_PAGES, 0, npages, 0);
+	if (page_idx >= DHD_RADIO_PAGES)
+		return NULL;
+	bitmap_set(r->pool_bitmap, page_idx, npages);
+	off = FLOW_BYTES + DHD_POOL_OFF + radio * DHD_RADIO_SLICE + (u32)page_idx * PAGE_SIZE;
+	ptr = (char *)rsvd_base + off;
+	memset(ptr, 0, (size_t)npages * PAGE_SIZE);
+	dma_wmb();
+	*phys_out = flows_phys + off;
+	return ptr;
+}
+
+static void dhd_pool_free_pages_locked(u32 radio, dma_addr_t phys, u32 npages)
+{
+	struct dhd_radio_state *r = &dhd_radios[radio];
+	u32 base_phys = flows_phys + FLOW_BYTES + DHD_POOL_OFF + radio * DHD_RADIO_SLICE;
+	u32 page_idx;
+
+	if (!npages || phys < base_phys)
+		return;
+	page_idx = (u32)(phys - base_phys) / PAGE_SIZE;
+	if (page_idx + npages > DHD_RADIO_PAGES)
+		return;
+	bitmap_clear(r->pool_bitmap, page_idx, npages);
+}
+
+static void *dhd_alloc_ring(struct pci_dev *pdev, size_t size,
+			    dma_addr_t *dma_handle, u32 *radio_idx_out)
+{
+	unsigned long flags;
+	u32 radio, npages;
+	void *ptr = NULL;
+
+	if (!pdev || !pdev->bus || !size || !dma_handle || !radio_idx_out)
+		return NULL;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS || !(READ_ONCE(dhd_radio_mask) & BIT(radio)))
+		return NULL;
+
+	npages = (u32)(ALIGN(size, PAGE_SIZE) / PAGE_SIZE);
+	spin_lock_irqsave(&dhd_pool_lock, flags);
+	if (!READ_ONCE(nat_running) || !ram_reserved || !rsvd_base)
+		goto out;
+	if (dhd_radios[radio].pdev && dhd_radios[radio].pdev != pdev)
+		goto out;
+	ptr = dhd_pool_alloc_pages_locked(radio, npages, dma_handle);
+	if (!ptr)
+		goto out;
+	dhd_radios[radio].alloc_count++;
+	dhd_radios[radio].pdev = pdev;
+	*radio_idx_out = radio;
+out:
+	spin_unlock_irqrestore(&dhd_pool_lock, flags);
+	return ptr;
+}
+
+static void dhd_free_ring(struct pci_dev *pdev, size_t size,
+			  void *cpu_addr, dma_addr_t dma_handle)
+{
+	unsigned long flags;
+	u32 radio, npages;
+
+	(void)cpu_addr;
+	if (!pdev || !pdev->bus || !size)
+		return;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return;
+
+	npages = (u32)(ALIGN(size, PAGE_SIZE) / PAGE_SIZE);
+	spin_lock_irqsave(&dhd_pool_lock, flags);
+	dhd_pool_free_pages_locked(radio, dma_handle, npages);
+	if (dhd_radios[radio].alloc_count)
+		dhd_radios[radio].alloc_count--;
+	if (!dhd_radios[radio].alloc_count && !dhd_radios[radio].attached)
+		dhd_radios[radio].pdev = NULL;
+	spin_unlock_irqrestore(&dhd_pool_lock, flags);
+}
+
+static unsigned int dhd_poll_complete_rings_locked(void)
+{
+	unsigned int r, total = 0;
+	u32 *ptrs;
+
+	if (!ram_reserved || !rsvd_base)
+		return 0;
+	ptrs = ram_ptr(FLOW_BYTES + POINTERS);
+	for (r = 0; r < DHD_MAX_RADIOS; r++) {
+		struct dhd_radio_state *rs = &dhd_radios[r];
+		unsigned int done = 0;
+
+		if (!rs->attached || !rs->cpl_ring_virt)
+			continue;
+		while (done < DHD_CPL_RING_ENTRIES) {
+			u32 *slot = (u32 *)((u8 *)rs->cpl_ring_virt + rs->cpl_rd_idx * 8U);
+			u32 raw = READ_ONCE(slot[0]);
+			u32 w0, type, pkt_idx;
+
+			if ((raw & 3U) == 2U)
+				break;
+			dma_rmb();
+			w0 = swab32(raw);
+			type = (w0 >> 24) & 3U;
+			if (type == 1U) {
+				pkt_idx = w0 & 0x3fffU;
+				atomic64_inc(&stat_dhd_tx_cpl);
+				if (pkt_idx < DHD_TX_SLOTS &&
+				    test_bit(pkt_idx, dhd_tx_slot_used) &&
+				    dhd_tx_slot_radio[pkt_idx] == r) {
+					ptrs[pkt_idx] = 0;
+					clear_bit(pkt_idx, dhd_tx_slot_used);
+				} else {
+					atomic64_inc(&stat_dhd_bad_cpl);
+				}
+			}
+			slot[1] = 0;
+			slot[0] = 0x00000002U;
+			rs->cpl_rd_idx = (rs->cpl_rd_idx + 1U) % DHD_CPL_RING_ENTRIES;
+			done++;
+		}
+		if (done)
+			dma_wmb();
+		total += done;
+	}
+	return total;
+}
+
+static unsigned int dhd_poll_complete_rings(void)
+{
+	unsigned long flags;
+	unsigned int done;
+
+	if (!READ_ONCE(dhd_attached_count))
+		return 0;
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	done = dhd_poll_complete_rings_locked();
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+	return done;
+}
+
+static int dhd_cpu_tx_wait_space_locked(void)
+{
+	void __iomem *at = memory_at(&runner_mem, DHD_CPU_TX_QUEUE_BASE + (u32)dhd_cpu_tx_wr_idx * 8U);
+	u8 next_wr = (dhd_cpu_tx_wr_idx + 1U) & 0xfU;
+	unsigned int tries;
+
+	if (!at || !mem_open || !runner_regs[0])
+		return -ENODEV;
+	for (tries = 0; tries < 200U; tries++) {
+		u8 rd = (u8)((swab32(readl(memory_at(&runner_mem, 0x46478U))) >> 8) & 0xfU);
+
+		if (rd != next_wr && !(swab32(readl(at)) & BIT(31)))
+			return 0;
+		udelay(1);
+	}
+	return -EBUSY;
+}
+
+/* Sub-op 1 invalidates the CAM key. Sub-op 0 walks pending descriptors,
+ * adjusts the shared FPM count and rewinds both dongle indices. Never issue
+ * it while the dongle can still fetch entries from the old ring.
+ */
+static int dhd_invalidate_locked(u32 radio, u16 flow_ring_id)
+{
+	void __iomem *at;
+	u32 w0, w1;
+	unsigned int wait;
+	int err;
+
+	err = dhd_cpu_tx_wait_space_locked();
+	if (err)
+		return err;
+	at = memory_at(&runner_mem, DHD_CPU_TX_QUEUE_BASE + (u32)dhd_cpu_tx_wr_idx * 8U);
+	w0 = 0xf0000000U;
+	w1 = 0x0eU |
+	     (((u32)flow_ring_id & 0x3ffU) << 18) |
+	     ((radio & 3U) << 28) |
+	     BIT(30);
+	writel(swab32(w1), at + 4);
+	writel(swab32(w0), at);
+	(void)readl(at);
+	writel(swab32(WAKE_PICO), runner_regs[0] + WAKEUP);
+	dhd_cpu_tx_wr_idx = (dhd_cpu_tx_wr_idx + 1U) & 0xfU;
+
+	for (wait = 0; wait < 500U; wait++) {
+		if (!(swab32(readl(at)) & BIT(31)))
+			return 0;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static bool dhd_key_cached(u32 base, u16 key)
+{
+	unsigned int i;
+
+	for (i = 0; i < 32; i += 4) {
+		u32 keys = swab32(readl(memory_at(&runner_mem, base + i)));
+
+		if ((keys >> 16) == key || (keys & 0xffff) == key)
+			return true;
+	}
+	return false;
+}
+
+/* Producers have stopped. The PCIe device still owns RD and can still
+ * observe WR until FLOW_RING_DELETE completes. brcmf_commonring_config()
+ * initializes both for the next generation before FLOW_RING_CREATE.
+ */
+static void dhd_disable_flowring_locked(u32 radio, struct dhd_tx_flowring *f)
+{
+	struct dhd_radio_state *r = &dhd_radios[radio];
+	u16 id = f->flow_ring_id, key = (radio << 10) | id;
+	u32 *entry = (u32 *)r->tx_mgmt_virt + id * 4U;
+	int err;
+
+	if (!READ_ONCE(nat_running) || !mem_open || !runner_regs[0])
+		return;
+
+	/* Disable cache refills as well as invalidating the current entry.
+	 * The firmware checks bit 1 in word 2 on both hits and misses.
+	 */
+	WRITE_ONCE(entry[2], swab32(((u32)f->items << 16) | BIT(1)));
+	dma_wmb();
+	err = dhd_invalidate_locked(radio, id);
+	if (!err && (dhd_key_cached(DHD_FLRING_LKP_DS, key) ||
+		     dhd_key_cached(DHD_FLRING_LKP_US, key)))
+		err = -EIO;
+	f->disable_failed = !!err;
+	if (err) {
+		atomic64_inc(&stat_dhd_disable_fail);
+		pr_err_ratelimited("ac86u_runner_nat: DHD disable radio=%u frid=%u failed: %d\n",
+				   radio, id, err);
+	}
+}
+
+static int dhd_tx_flowring_create(struct pci_dev *pdev, u16 flowid,
+				  u8 ifidx, const u8 da[6], u8 prio,
+				  dma_addr_t ring_phys, u16 items)
+{
+	struct dhd_radio_state *r;
+	unsigned long flags;
+	u32 radio;
+	u16 flow_ring_id;
+	u32 *entry;
+
+	if (!pdev || !pdev->bus || !da || flowid >= DHD_MAX_FLOWRINGS)
+		return -EINVAL;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return -EINVAL;
+	flow_ring_id = flowid + DHD_FLOW_RING_IDSTART;
+
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	r = &dhd_radios[radio];
+	if (!r->attached || !r->tx_mgmt_virt || !r->flowrings) {
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		return -ENODEV;
+	}
+	/* Never post to an old DMA base if a previous invalidation failed. */
+	if (r->flowrings[flowid].disable_failed) {
+		dhd_disable_flowring_locked(radio, &r->flowrings[flowid]);
+		if (r->flowrings[flowid].disable_failed) {
+			spin_unlock_irqrestore(&dhd_tx_lock, flags);
+			return -EIO;
+		}
+	}
+
+	entry = (u32 *)((u8 *)r->tx_mgmt_virt + (u32)flow_ring_id * 16U);
+	entry[0] = swab32((u32)ring_phys);
+	entry[1] = 0;
+	entry[2] = swab32(((u32)items) << 16);
+	entry[3] = 0;
+	dma_wmb();
+
+	if (!r->flowrings[flowid].active)
+		r->active_flowrings++;
+	r->flowrings[flowid].active = true;
+	r->flowrings[flowid].ifidx = ifidx;
+	r->flowrings[flowid].prio = prio;
+	memcpy(r->flowrings[flowid].da, da, ETH_ALEN);
+	r->flowrings[flowid].flow_ring_id = flow_ring_id;
+	r->flowrings[flowid].ring_phys = ring_phys;
+	r->flowrings[flowid].items = items;
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+
+	pr_debug("ac86u_runner_nat: DHD TX flowring created radio=%u flowid=%u frid=%u ifidx=%u prio=%u da=%pM phys=%08x items=%u\n",
+		radio, flowid, flow_ring_id, ifidx, prio, da, (u32)ring_phys, items);
+	return 0;
+}
+
+/* Called in process context after RING_CLOSING, before submitting the
+ * dongle's delete request. Serialize with installation of reverse rules.
+ */
+static void dhd_tx_flowring_delete(struct pci_dev *pdev, u16 flowid)
+{
+	struct dhd_radio_state *r;
+	struct dhd_tx_flowring *f;
+	unsigned long flags;
+	u32 radio, i;
+
+	if (!pdev || !pdev->bus || flowid >= DHD_MAX_FLOWRINGS)
+		return;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return;
+
+	mutex_lock(&hw_lock);
+	r = &dhd_radios[radio];
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	if (!r->flowrings || !r->flowrings[flowid].active) {
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		goto out;
+	}
+	f = &r->flowrings[flowid];
+	f->active = false;
+	r->active_flowrings--;
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+
+	/* Drop ingress steering before retiring the target. Deferred GC can
+	 * otherwise leave NATC pointing at a freed or reassigned ring.
+	 */
+	for (i = 0; i < MAX_FLOWS_LIMIT; i++) {
+		struct nat_flow_entry *e = &flow_table[i];
+
+		if (e->active && e->is_wifi && e->has_rev &&
+		    e->wifi_radio == radio && e->wifi_flow_ring_id == f->flow_ring_id)
+			nat_teardown_slot(i, false, false);
+	}
+
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	dhd_disable_flowring_locked(radio, f);
+	(void)dhd_poll_complete_rings_locked();
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+	if (READ_ONCE(nat_running) && mem_open)
+		pr_debug("ac86u_runner_nat: DHD retiring radio=%u frid=%u wr=%u rd=%u in_use=%u\n",
+			radio, f->flow_ring_id,
+			le16_to_cpu(READ_ONCE(((__le16 *)r->r2d_wr_arr_virt)[f->flow_ring_id])),
+			le16_to_cpu(READ_ONCE(((__le16 *)r->r2d_rd_arr_virt)[f->flow_ring_id])),
+			swab32(readl(memory_at(&runner_mem, DHD_TX_POST_THRESH))) & 0xffff);
+out:
+	mutex_unlock(&hw_lock);
+}
+
+static int dhd_tx_xmit(struct pci_dev *pdev, u16 flowid, u8 ifidx,
+		       u8 prio, struct sk_buff *skb)
+{
+	struct dhd_radio_state *r;
+	unsigned long flags, pkt_idx;
+	u32 radio, slot_off, slot_phys, w0, w1;
+	u8 *slot_virt;
+	void __iomem *at;
+	unsigned int retries;
+	int err;
+
+	if (!pdev || !pdev->bus || !skb || flowid >= DHD_MAX_FLOWRINGS)
+		return -EINVAL;
+	if (skb->len < ETH_HLEN || skb->len > DHD_TX_MAX_FRAME)
+		return -EINVAL;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	r = &dhd_radios[radio];
+	if (!READ_ONCE(nat_running) || !r->attached || !r->flowrings ||
+	    !r->flowrings[flowid].active || !ram_reserved || !rsvd_base) {
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		return -ENODEV;
+	}
+
+	(void)dhd_poll_complete_rings_locked();
+	pkt_idx = find_first_zero_bit(dhd_tx_slot_used, DHD_TX_SLOTS);
+	for (retries = 0; pkt_idx >= DHD_TX_SLOTS && retries < 20U; retries++) {
+		udelay(5);
+		(void)dhd_poll_complete_rings_locked();
+		pkt_idx = find_first_zero_bit(dhd_tx_slot_used, DHD_TX_SLOTS);
+	}
+	if (pkt_idx >= DHD_TX_SLOTS) {
+		atomic64_inc(&stat_dhd_slot_busy);
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		return -EBUSY;
+	}
+
+	err = dhd_cpu_tx_wait_space_locked();
+	if (err) {
+		if (err == -EBUSY)
+			atomic64_inc(&stat_dhd_queue_busy);
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		return err;
+	}
+
+	slot_off = FLOW_BYTES + DHD_TX_BUF_OFF + (u32)pkt_idx * DHD_TX_SLOT_SIZE;
+	slot_virt = (u8 *)rsvd_base + slot_off;
+	slot_phys = flows_phys + slot_off;
+	if (skb_copy_bits(skb, 0, slot_virt + DHD_TX_HEADROOM, skb->len)) {
+		spin_unlock_irqrestore(&dhd_tx_lock, flags);
+		return -EFAULT;
+	}
+
+	dhd_tx_slot_radio[pkt_idx] = radio;
+	set_bit(pkt_idx, dhd_tx_slot_used);
+	ram_ptr(FLOW_BYTES + POINTERS)[pkt_idx] = swab32(slot_phys + DHD_TX_HEADROOM);
+	dma_wmb();
+
+	at = memory_at(&runner_mem, DHD_CPU_TX_QUEUE_BASE + (u32)dhd_cpu_tx_wr_idx * 8U);
+	w1 = ((u32)pkt_idx & 0x3fffU) |
+	     ((((u32)flowid + DHD_FLOW_RING_IDSTART) & 0x3ffU) << 14) |
+	     ((radio & 3U) << 24) |
+	     (((u32)ifidx & 0xfU) << 26);
+	w0 = 0xb3400000U | (((u32)prio & 7U) << 19) | (skb->len & 0xfffU);
+	writel(swab32(w1), at + 4);
+	writel(swab32(w0), at);
+	(void)readl(at);
+	writel(swab32(WAKE_PICO), runner_regs[0] + WAKEUP);
+	dhd_cpu_tx_wr_idx = (dhd_cpu_tx_wr_idx + 1U) & 0xfU;
+	atomic64_inc(&stat_dhd_tx_xmit);
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+	return 0;
+}
+
+static bool dhd_lookup_flowring(u8 radio, u8 ifidx, const u8 da[ETH_ALEN],
+				u16 *flow_ring_id_out, u8 *prio_out)
+{
+	struct dhd_radio_state *r;
+	unsigned long flags;
+	unsigned int i;
+	bool found = false;
+	u16 best_frid = 0;
+	u8 best_prio = 0xff;
+
+	if (radio >= DHD_MAX_RADIOS)
+		return false;
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	r = &dhd_radios[radio];
+	if (r->attached && r->flowrings) {
+		for (i = 0; i < DHD_MAX_FLOWRINGS; i++) {
+			const struct dhd_tx_flowring *f = &r->flowrings[i];
+
+			if (!f->active || f->ifidx != ifidx || !ether_addr_equal(f->da, da))
+				continue;
+			if (!found || f->prio < best_prio) {
+				best_frid = f->flow_ring_id;
+				best_prio = f->prio;
+				found = true;
+				if (best_prio == 0)
+					break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+	if (found) {
+		*flow_ring_id_out = best_frid;
+		*prio_out = best_prio;
+	}
+	return found;
+}
+
+static int dhd_pcie_bar2_open(u32 radio)
+{
+	struct dhd_radio_state *r = &dhd_radios[radio];
+	u32 base = (radio ? PCIE1_BASE : PCIE0_BASE) + PCIE_MISC_OFF;
+	void __iomem *misc;
+	u32 bar1, b2_lo, b2_hi, rm_lo, rm_hi;
+
+	if (r->bar2_programmed)
+		return 0;
+	misc = ioremap(base, 0x100);
+	if (!misc)
+		return -ENOMEM;
+
+	bar1 = readl(misc + PCIE_RC_BAR1_LO);
+	b2_lo = readl(misc + PCIE_RC_BAR2_LO);
+	b2_hi = readl(misc + PCIE_RC_BAR2_HI);
+	rm_lo = readl(misc + PCIE_UBUS_BAR2_LO);
+	rm_hi = readl(misc + PCIE_UBUS_BAR2_HI);
+
+	if (b2_lo == PCIE_BAR2_UBUS_CFG && b2_hi == 0 &&
+	    rm_lo == PCIE_BAR2_UBUS_REMAP && rm_hi == 0) {
+		pr_info("ac86u_runner_nat: PCIe%u BAR2 already mapped (bar1=%08x bar2=%08x remap=%08x)\n",
+			radio, bar1, b2_lo, rm_lo);
+		iounmap(misc);
+		return 0;
+	}
+	if ((b2_lo & 0x1fU) != 0) {
+		pr_err("ac86u_runner_nat: PCIe%u BAR2 in use (bar1=%08x bar2=%08x remap=%08x)\n",
+		       radio, bar1, b2_lo, rm_lo);
+		iounmap(misc);
+		return -EBUSY;
+	}
+
+	r->was_bar2_lo = b2_lo;
+	r->was_bar2_hi = b2_hi;
+	r->was_remap_lo = rm_lo;
+	r->was_remap_hi = rm_hi;
+
+	writel(PCIE_BAR2_UBUS_CFG, misc + PCIE_RC_BAR2_LO);
+	writel(0, misc + PCIE_RC_BAR2_HI);
+	writel(PCIE_BAR2_UBUS_REMAP, misc + PCIE_UBUS_BAR2_LO);
+	writel(0, misc + PCIE_UBUS_BAR2_HI);
+	b2_lo = readl(misc + PCIE_RC_BAR2_LO);
+	rm_lo = readl(misc + PCIE_UBUS_BAR2_LO);
+	iounmap(misc);
+
+	r->bar2_programmed = true;
+	pr_info("ac86u_runner_nat: PCIe%u BAR2 mapped at runtime (bar1=%08x bar2=%08x remap=%08x)\n",
+		radio, bar1, b2_lo, rm_lo);
+	return 0;
+}
+
+static void dhd_pcie_bar2_close(u32 radio)
+{
+	struct dhd_radio_state *r = &dhd_radios[radio];
+	u32 base = (radio ? PCIE1_BASE : PCIE0_BASE) + PCIE_MISC_OFF;
+	void __iomem *misc;
+
+	if (!r->bar2_programmed)
+		return;
+	misc = ioremap(base, 0x100);
+	if (misc) {
+		writel(r->was_remap_hi, misc + PCIE_UBUS_BAR2_HI);
+		writel(r->was_remap_lo, misc + PCIE_UBUS_BAR2_LO);
+		writel(r->was_bar2_hi, misc + PCIE_RC_BAR2_HI);
+		writel(r->was_bar2_lo, misc + PCIE_RC_BAR2_LO);
+		(void)readl(misc + PCIE_RC_BAR2_LO);
+		iounmap(misc);
+	}
+	r->bar2_programmed = false;
+}
+
+static int dhd_rx_attach(struct pci_dev *pdev,
+			 const struct bcm4908_runner_dhd_rx_cfg *cfg,
+			 struct bcm4908_runner_dhd_wakeup *wakeup_out)
+{
+	struct dhd_radio_state *r;
+	struct dhd_tx_flowring *flowrings = NULL;
+	void *tx_mgmt_virt = NULL, *cpl_ring_virt = NULL;
+	dma_addr_t tx_mgmt_phys = 0, cpl_ring_phys = 0;
+	unsigned long flags;
+	u32 radio, cb, ca, rp, cpl, i;
+	u32 *alloc_toks = NULL;
+	int err = 0;
+
+	if (!pdev || !cfg || !wakeup_out || cfg->radio_idx >= DHD_MAX_RADIOS)
+		return -EINVAL;
+	if (cfg->rx_post_items != DHD_RX_POST_ITEMS ||
+	    cfg->rx_cpl_items != DHD_RX_POST_ITEMS ||
+	    cfg->tx_cpl_items != DHD_RX_POST_ITEMS ||
+	    !cfg->rx_post_virt || !cfg->r2d_wr_arr_virt || !cfg->r2d_rd_arr_virt)
+		return -EINVAL;
+
+	radio = cfg->radio_idx;
+	alloc_toks = kmalloc_array(DHD_RX_PREFILL, sizeof(u32), GFP_KERNEL);
+	flowrings = kcalloc(DHD_MAX_FLOWRINGS, sizeof(*flowrings), GFP_KERNEL);
+	if (!alloc_toks || !flowrings) {
+		kfree(alloc_toks);
+		kfree(flowrings);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&hw_lock);
+	if (!READ_ONCE(nat_running) || !fpm || !mem_open) {
+		err = -ENODEV;
+		goto out_unlock;
+	}
+	r = &dhd_radios[radio];
+	if (r->attached) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
+
+	spin_lock_irqsave(&dhd_pool_lock, flags);
+	tx_mgmt_virt = dhd_pool_alloc_pages_locked(radio, DHD_TX_MGMT_PAGES, &tx_mgmt_phys);
+	if (tx_mgmt_virt)
+		cpl_ring_virt = dhd_pool_alloc_pages_locked(radio, 1, &cpl_ring_phys);
+	if (!cpl_ring_virt && tx_mgmt_virt) {
+		dhd_pool_free_pages_locked(radio, tx_mgmt_phys, DHD_TX_MGMT_PAGES);
+		tx_mgmt_virt = NULL;
+	}
+	spin_unlock_irqrestore(&dhd_pool_lock, flags);
+	if (!tx_mgmt_virt || !cpl_ring_virt) {
+		err = -ENOMEM;
+		goto out_unlock;
+	}
+
+	err = dhd_pcie_bar2_open(radio);
+	if (err)
+		goto out_free_pool;
+
+	/* Initialize DHD_COMPLETE_RING slots with empty marker (byte 0 = 0x02) */
+	for (i = 0; i < DHD_CPL_RING_ENTRIES; i++) {
+		u32 *slot = (u32 *)((u8 *)cpl_ring_virt + i * 8U);
+
+		slot[0] = 0x00000002U;
+		slot[1] = 0;
+	}
+	dma_wmb();
+
+	/* Pre-allocate 1023 FPM Pool 1 buffers (2048 B each) for H2D_RXPOST */
+	for (i = 0; i < DHD_RX_PREFILL; i++) {
+		u32 fpm_tok = readl(fpm + FPM_POOL1_ALLOC_MAX);
+		u32 pool, idx, rdp_tok, buf_phys;
+		u32 *desc = (u32 *)((u8 *)cfg->rx_post_virt + i * 32U);
+
+		if (!(fpm_tok & BIT(31))) {
+			while (i--)
+				writel(alloc_toks[i], fpm + FPM_FREE_TOKEN);
+			dhd_pcie_bar2_close(radio);
+			err = -ENOMEM;
+			goto out_free_pool;
+		}
+		alloc_toks[i] = fpm_tok;
+		pool = (fpm_tok >> 29) & 1U;
+		idx = (fpm_tok >> 12) & 0x1ffffU;
+		rdp_tok = idx | (pool << 17);
+		buf_phys = buffers_phys + (pool ? (16U << 20) : 0U) + idx * 256U;
+
+		desc[0] = 0x00000011U | (radio << 8);
+		desc[1] = swab32(rdp_tok | 0x340000U);
+		desc[2] = 0x08000000U;
+		desc[3] = 0;
+		desc[4] = 0;
+		desc[5] = 0;
+		desc[6] = buf_phys + DHD_RX_HEADROOM_OFF;
+		desc[7] = 0;
+	}
+	dma_wmb();
+
+	/* Initialize shared Runner DHD TX SRAM state once on first radio attach */
+	if (dhd_attached_count == 0) {
+		for (i = 0; i < 32U; i += 4U) {
+			void __iomem *ds = memory_at(&runner_mem, DHD_FLRING_LKP_DS + i);
+			void __iomem *us = memory_at(&runner_mem, DHD_FLRING_LKP_US + i);
+
+			if (ds)
+				writel(readl(ds) | 0x00800080U, ds);
+			if (us)
+				writel(readl(us) | 0x00800080U, us);
+		}
+		for (i = 0; i < 48U; i += 4U) {
+			writel(0, memory_at(&runner_mem, DHD_DS_TX_POST_BUF + i));
+			writel(0, memory_at(&runner_mem, DHD_US_TX_POST_BUF + i));
+		}
+		/* TX_POST descriptor template: byte 0 = 0x0f (MSGBUF_TYPE_TX_POST), byte 0x17 = 1 (seg_cnt) */
+		writel(0x0000000fU, memory_at(&runner_mem, DHD_DS_TX_POST_BUF + 0x00));
+		writel(0x01000000U, memory_at(&runner_mem, DHD_DS_TX_POST_BUF + 0x14));
+		writel(0x0000000fU, memory_at(&runner_mem, DHD_US_TX_POST_BUF + 0x00));
+		writel(0x01000000U, memory_at(&runner_mem, DHD_US_TX_POST_BUF + 0x14));
+		/* Threshold BE16 = 0x1000 (4096), in-flight counter BE16 = 0 */
+		writel(0x00000010U, memory_at(&runner_mem, DHD_TX_POST_THRESH));
+	}
+
+	/* Program DHD_COMPLETE_RING descriptor in Runner SRAM (0x1aa40 + radio*16) */
+	cpl = DHD_CPL_RING_DESC_BASE + radio * 16U;
+	writel(swab32((u32)cpl_ring_phys), memory_at(&runner_mem, cpl + 0x00));
+	writel(swab32(DHD_CPL_RING_ENTRIES), memory_at(&runner_mem, cpl + 0x04));
+	writel(swab32((u32)cpl_ring_phys), memory_at(&runner_mem, cpl + 0x08));
+	writel(swab32((u32)cpl_ring_phys + (DHD_CPL_RING_ENTRIES - 1U) * 8U),
+	       memory_at(&runner_mem, cpl + 0x0c));
+
+	/* Program DHD_RADIO_INSTANCE_COMMON_B_DATA[radio] (0x46200 + radio*64) */
+	cb = DHD_COMMON_B_BASE + radio * 64U;
+	writel(swab32(cfg->dongle_wakeup_reg), memory_at(&runner_mem, cb + 0x00));
+	writel(swab32(cfg->r2d_wr_arr_phys), memory_at(&runner_mem, cb + 0x04));
+	writel(swab32(cfg->d2r_rd_arr_phys + 2U), memory_at(&runner_mem, cb + 0x08));
+	writel(swab32(cfg->r2d_rd_arr_phys), memory_at(&runner_mem, cb + 0x0c));
+	writel(swab32(cfg->d2r_wr_arr_phys + 2U), memory_at(&runner_mem, cb + 0x10));
+	writel(swab32(cfg->rx_post_phys), memory_at(&runner_mem, cb + 0x14));
+	writel(swab32(cfg->tx_cpl_phys), memory_at(&runner_mem, cb + 0x18));
+	writel(swab32(cfg->rx_cpl_phys), memory_at(&runner_mem, cb + 0x1c));
+	writel(swab32((u32)tx_mgmt_phys), memory_at(&runner_mem, cb + 0x20));
+	writel(DHD_RX_PREFILL, memory_at(&runner_mem, cb + 0x24));
+	writel(0, memory_at(&runner_mem, cb + 0x28));
+	writel(cfg->add_llcsnap ? (1U << 24) : 0U, memory_at(&runner_mem, cb + 0x2c));
+
+	/* Program DHD_RADIO_INSTANCE_COMMON_A_DATA[radio] (0x031c0 + radio*16) */
+	ca = DHD_COMMON_A_BASE + radio * 16U;
+	writel(swab32(cfg->dongle_wakeup_reg), memory_at(&runner_mem, ca + 0x00));
+	writel(0, memory_at(&runner_mem, ca + 0x04));
+	writel(0, memory_at(&runner_mem, ca + 0x08));
+	writel(0, memory_at(&runner_mem, ca + 0x0c));
+
+	/* Program H2D_RXPOST refill template in Runner SRAM (0x5a300 + radio*32) */
+	rp = DHD_RX_POST_BUF_BASE + radio * 32U;
+	writel(0x00000011U | (radio << 8), memory_at(&runner_mem, rp + 0x00));
+	writel(0, memory_at(&runner_mem, rp + 0x04));
+	writel(0x08000000U, memory_at(&runner_mem, rp + 0x08));
+	for (i = 0x0c; i < 0x20; i += 4U)
+		writel(0, memory_at(&runner_mem, rp + i));
+
+	/* Publish H2D_RXPOST write index = 1023 (0x03ff) in host idxbuf */
+	((__le16 *)cfg->r2d_wr_arr_virt)[1] = cpu_to_le16(DHD_RX_PREFILL);
+	dma_wmb();
+
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	r->pdev = pdev;
+	r->dongle_wakeup_reg = cfg->dongle_wakeup_reg;
+	r->r2d_wr_arr_phys = cfg->r2d_wr_arr_phys;
+	r->r2d_rd_arr_phys = cfg->r2d_rd_arr_phys;
+	r->d2r_wr_arr_phys = cfg->d2r_wr_arr_phys;
+	r->d2r_rd_arr_phys = cfg->d2r_rd_arr_phys;
+	r->r2d_wr_arr_virt = cfg->r2d_wr_arr_virt;
+	r->r2d_rd_arr_virt = cfg->r2d_rd_arr_virt;
+	r->rx_post_phys = cfg->rx_post_phys;
+	r->rx_cpl_phys = cfg->rx_cpl_phys;
+	r->tx_cpl_phys = cfg->tx_cpl_phys;
+	r->rx_post_virt = cfg->rx_post_virt;
+	r->tx_mgmt_virt = tx_mgmt_virt;
+	r->tx_mgmt_phys = tx_mgmt_phys;
+	r->cpl_ring_virt = cpl_ring_virt;
+	r->cpl_ring_phys = cpl_ring_phys;
+	r->cpl_rd_idx = 0;
+	r->flowrings = flowrings;
+	r->active_flowrings = 0;
+	WRITE_ONCE(r->attached, true);
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+	flowrings = NULL;
+	WRITE_ONCE(dhd_attached_count, dhd_attached_count + 1U);
+
+	wakeup_out->rx_cpl_reg = RUNNER_BASE + 0x9a004U;
+	wakeup_out->rx_cpl_val = swab32(40U + radio);
+	wakeup_out->tx_cpl_reg = RUNNER_BASE + 0x99004U;
+	wakeup_out->tx_cpl_val = swab32(16U + radio);
+
+	pr_info("ac86u_runner_nat: DHD RX+TX attached radio=%u wakeup=%08x rxpost=%08x rxcpl=%08x txcpl=%08x mgmt=%08x cpl=%08x llcsnap=%u\n",
+		radio, cfg->dongle_wakeup_reg, cfg->rx_post_phys, cfg->rx_cpl_phys,
+		cfg->tx_cpl_phys, (u32)tx_mgmt_phys, (u32)cpl_ring_phys,
+		cfg->add_llcsnap ? 1U : 0U);
+	goto out_unlock;
+
+out_free_pool:
+	spin_lock_irqsave(&dhd_pool_lock, flags);
+	if (cpl_ring_virt)
+		dhd_pool_free_pages_locked(radio, cpl_ring_phys, 1);
+	if (tx_mgmt_virt)
+		dhd_pool_free_pages_locked(radio, tx_mgmt_phys, DHD_TX_MGMT_PAGES);
+	spin_unlock_irqrestore(&dhd_pool_lock, flags);
+out_unlock:
+	mutex_unlock(&hw_lock);
+	kfree(alloc_toks);
+	kfree(flowrings);
+	return err;
+}
+
+static void dhd_rx_detach(struct pci_dev *pdev)
+{
+	struct dhd_radio_state *r;
+	struct dhd_tx_flowring *flowrings = NULL;
+	dma_addr_t tx_mgmt_phys = 0, cpl_ring_phys = 0;
+	unsigned long flags;
+	u32 radio, i, cb, cpl;
+
+	if (!pdev || !pdev->bus)
+		return;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return;
+
+	mutex_lock(&hw_lock);
+	r = &dhd_radios[radio];
+	if (!r->attached) {
+		dhd_pcie_bar2_close(radio);
+		mutex_unlock(&hw_lock);
+		return;
+	}
+	for (i = 0; i < MAX_FLOWS_LIMIT; i++)
+		if (flow_table[i].active && flow_table[i].is_wifi &&
+		    flow_table[i].wifi_radio == radio)
+			nat_teardown_slot(i, false, false);
+
+	spin_lock_irqsave(&dhd_tx_lock, flags);
+	WRITE_ONCE(r->attached, false);
+	if (r->flowrings) {
+		for (i = 0; i < DHD_MAX_FLOWRINGS; i++) {
+			if (r->flowrings[i].active) {
+				dhd_disable_flowring_locked(radio, &r->flowrings[i]);
+				r->flowrings[i].active = false;
+			}
+		}
+		flowrings = r->flowrings;
+		r->flowrings = NULL;
+	}
+	r->active_flowrings = 0;
+	tx_mgmt_phys = r->tx_mgmt_phys;
+	cpl_ring_phys = r->cpl_ring_phys;
+	r->tx_mgmt_virt = NULL;
+	r->tx_mgmt_phys = 0;
+	r->cpl_ring_virt = NULL;
+	r->cpl_ring_phys = 0;
+	r->r2d_wr_arr_virt = NULL;
+	r->r2d_rd_arr_virt = NULL;
+	spin_unlock_irqrestore(&dhd_tx_lock, flags);
+
+	if (dhd_attached_count)
+		WRITE_ONCE(dhd_attached_count, dhd_attached_count - 1U);
+	for (i = 0; i < DHD_MAX_IFACES; i++)
+		RCU_INIT_POINTER(r->ifaces[i], NULL);
+	if (mem_open) {
+		cb = DHD_COMMON_B_BASE + radio * 64U;
+		for (i = 0; i < 64U; i += 4U)
+			writel(0, memory_at(&runner_mem, cb + i));
+		cpl = DHD_CPL_RING_DESC_BASE + radio * 16U;
+		for (i = 0; i < 16U; i += 4U)
+			writel(0, memory_at(&runner_mem, cpl + i));
+	}
+	spin_lock_irqsave(&dhd_pool_lock, flags);
+	if (cpl_ring_phys)
+		dhd_pool_free_pages_locked(radio, cpl_ring_phys, 1);
+	if (tx_mgmt_phys)
+		dhd_pool_free_pages_locked(radio, tx_mgmt_phys, DHD_TX_MGMT_PAGES);
+	if (!r->alloc_count)
+		r->pdev = NULL;
+	spin_unlock_irqrestore(&dhd_pool_lock, flags);
+
+	dhd_pcie_bar2_close(radio);
+	mutex_unlock(&hw_lock);
+	synchronize_rcu();
+	kfree(flowrings);
+	pr_info("ac86u_runner_nat: DHD RX+TX detached radio=%u\n", radio);
+}
+
+static void dhd_if_update(struct pci_dev *pdev, u8 ifidx,
+			  struct net_device *ndev)
+{
+	u32 radio;
+
+	if (!pdev || !pdev->bus || ifidx >= DHD_MAX_IFACES)
+		return;
+	radio = (u32)pci_domain_nr(pdev->bus);
+	if (radio >= DHD_MAX_RADIOS)
+		return;
+
+	rcu_assign_pointer(dhd_radios[radio].ifaces[ifidx], ndev);
+	pr_info("ac86u_runner_nat: DHD radio=%u ifidx=%u -> %s\n",
+		radio, ifidx, ndev ? ndev->name : "(none)");
+}
+
+static const struct bcm4908_runner_dhd_ops runner_dhd_ops = {
+	.owner			= THIS_MODULE,
+	.alloc_ring		= dhd_alloc_ring,
+	.free_ring		= dhd_free_ring,
+	.rx_attach		= dhd_rx_attach,
+	.rx_detach		= dhd_rx_detach,
+	.if_update		= dhd_if_update,
+	.tx_flowring_create	= dhd_tx_flowring_create,
+	.tx_flowring_delete	= dhd_tx_flowring_delete,
+	.tx_xmit		= dhd_tx_xmit,
+};
+#else
+static inline unsigned int dhd_poll_complete_rings(void)
+{
+	return 0;
+}
+
+static inline bool dhd_lookup_flowring(u8 radio, u8 ifidx, const u8 da[ETH_ALEN],
+				       u16 *flow_ring_id_out, u8 *prio_out)
+{
+	(void)radio;
+	(void)ifidx;
+	(void)da;
+	(void)flow_ring_id_out;
+	(void)prio_out;
+	return false;
+}
+#endif /* CONFIG_BCM4908_RUNNER_DHD */
+
 static int sw_port_from_name(const char *name)
 {
 	if (!strcmp(name, "lan4"))
@@ -1282,15 +2303,22 @@ static const char *sw_port_name(int p)
 	}
 }
 
-static int resolve_lan_sw_port(const struct net_device *dev, const u8 *daddr)
+static int resolve_lan_path(const struct net_device *dev, const u8 *daddr,
+			    bool *is_wifi, u8 *wifi_radio, u8 *wifi_ifidx)
 {
 	struct net_device_path_ctx ctx = {
 		.dev = dev,
 	};
 	int depth;
 
-	if (!netif_is_bridge_master(dev))
+	*is_wifi = false;
+	if (!netif_is_bridge_master(dev)) {
+		if (dhd_match_netdev(dev, wifi_radio, wifi_ifidx)) {
+			*is_wifi = true;
+			return 0;
+		}
 		return sw_port_from_name(dev->name);
+	}
 
 	memcpy(ctx.daddr, daddr, ETH_ALEN);
 	for (depth = 0; depth < NET_DEVICE_PATH_STACK_MAX; depth++) {
@@ -1299,8 +2327,13 @@ static int resolve_lan_sw_port(const struct net_device *dev, const u8 *daddr)
 
 		if (!ctx.dev)
 			return -1;
-		if (!ctx.dev->netdev_ops || !ctx.dev->netdev_ops->ndo_fill_forward_path)
+		if (!ctx.dev->netdev_ops || !ctx.dev->netdev_ops->ndo_fill_forward_path) {
+			if (dhd_match_netdev(ctx.dev, wifi_radio, wifi_ifidx)) {
+				*is_wifi = true;
+				return 0;
+			}
 			return sw_port_from_name(ctx.dev->name);
+		}
 
 		memset(&path, 0, sizeof(path));
 		if (ctx.dev->netdev_ops->ndo_fill_forward_path(&ctx, &path) < 0)
@@ -1314,6 +2347,10 @@ static int resolve_lan_sw_port(const struct net_device *dev, const u8 *daddr)
 			return path.dsa.port;
 		if (path.dev && sw_port_from_name(path.dev->name) >= 0)
 			return sw_port_from_name(path.dev->name);
+		if (path.dev && dhd_match_netdev(path.dev, wifi_radio, wifi_ifidx)) {
+			*is_wifi = true;
+			return 0;
+		}
 		if (ctx.dev == last)
 			return -1;
 	}
@@ -1323,6 +2360,25 @@ static int resolve_lan_sw_port(const struct net_device *dev, const u8 *daddr)
 static bool ct_matches_req(const struct nat_flow_entry *e, const struct nf_conn *ct)
 {
 	return e->active && e->ct == ct;
+}
+
+static void mark_ct_closing(struct nf_conn *ct)
+{
+	unsigned int i;
+	bool hit = false;
+
+	spin_lock_bh(&table_lock);
+	for (i = 0; i < MAX_FLOWS_LIMIT; i++) {
+		struct nat_flow_entry *e = &flow_table[i];
+
+		if (e->active && e->ct == ct && !e->closing) {
+			e->closing = true;
+			hit = true;
+		}
+	}
+	spin_unlock_bh(&table_lock);
+	if (hit)
+		schedule_delayed_work(&gc_work, 0);
 }
 
 static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf_hook_state *state)
@@ -1335,6 +2391,8 @@ static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf
 	struct neighbour *n_wan = NULL, *n_lan = NULL;
 	struct nat_add_req req = {};
 	int lan_sw_port = -1;
+	bool is_wifi = false;
+	u8 wifi_radio = 0, wifi_ifidx = 0;
 	unsigned int i;
 	bool found = false;
 	u8 proto;
@@ -1342,9 +2400,7 @@ static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf
 	(void)priv;
 	if (!READ_ONCE(nat_running))
 		return NF_ACCEPT;
-	if (!state->in || !state->out || strcmp(state->out->name, "wan") != 0)
-		return NF_ACCEPT;
-	if (strcmp(state->in->name, "br-lan") != 0 && sw_port_from_name(state->in->name) < 0)
+	if (!state->in || !state->out)
 		return NF_ACCEPT;
 	if (skb->protocol != htons(ETH_P_IP) || !pskb_may_pull(skb, sizeof(struct iphdr)))
 		return NF_ACCEPT;
@@ -1353,6 +2409,24 @@ static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf
 		return NF_ACCEPT;
 	proto = iph->protocol;
 	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
+		return NF_ACCEPT;
+
+	/* Catch reverse-direction TCP FIN/RST from WAN for unidirectional Wi-Fi upload flows */
+	if (strcmp(state->out->name, "wan") != 0) {
+		if (proto == IPPROTO_TCP && READ_ONCE(dhd_attached_count) &&
+		    strcmp(state->in->name, "wan") == 0 &&
+		    pskb_may_pull(skb, iph->ihl * 4 + sizeof(struct tcphdr))) {
+			const struct tcphdr *th = (const struct tcphdr *)((const u8 *)ip_hdr(skb) + ip_hdr(skb)->ihl * 4);
+
+			if (th->fin || th->rst) {
+				ct = nf_ct_get(skb, &ctinfo);
+				if (ct)
+					mark_ct_closing(ct);
+			}
+		}
+		return NF_ACCEPT;
+	}
+	if (strcmp(state->in->name, "br-lan") != 0 && sw_port_from_name(state->in->name) < 0)
 		return NF_ACCEPT;
 
 	ct = nf_ct_get(skb, &ctinfo);
@@ -1414,12 +2488,12 @@ static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf
 	}
 	neigh_release(n_lan);
 
-	lan_sw_port = resolve_lan_sw_port(state->in, req.lan_dst_mac);
+	lan_sw_port = resolve_lan_path(state->in, req.lan_dst_mac, &is_wifi, &wifi_radio, &wifi_ifidx);
 	memcpy(req.wan_src_mac, state->out->dev_addr, ETH_ALEN);
 	memcpy(req.lan_src_mac, state->in->dev_addr, ETH_ALEN);
 	rcu_read_unlock();
 
-	if (lan_sw_port < 0 || lan_sw_port > 3) {
+	if (!is_wifi && (lan_sw_port < 0 || lan_sw_port > 3)) {
 		atomic64_inc(&stat_skip_non_wired);
 		return NF_ACCEPT;
 	}
@@ -1429,8 +2503,11 @@ static unsigned int nat_nf_hook(void *priv, struct sk_buff *skb, const struct nf
 		return NF_ACCEPT;
 	}
 
+	req.is_wifi = is_wifi;
 	req.proto = proto;
-	req.lan_sw_port = (u8)lan_sw_port;
+	req.lan_sw_port = is_wifi ? 0 : (u8)lan_sw_port;
+	req.wifi_radio = wifi_radio;
+	req.wifi_ifidx = wifi_ifidx;
 	req.lan_ip = ntohl(td->src.u3.ip);
 	req.ext_ip = ntohl(td->dst.u3.ip);
 	req.wan_ip = ntohl(tr->dst.u3.ip);
@@ -1483,9 +2560,11 @@ static void nat_add_work_fn(struct work_struct *work)
 		struct flow_spec fwd = {}, rev = {};
 		struct nat_flow_entry *e;
 		unsigned int idx, cap;
-		u16 fwd_slot = 0, rev_slot = 0;
+		u16 fwd_slot = 0, rev_slot = 0, wifi_frid = 0;
+		u8 wifi_prio = 0;
 		u32 fwd_key[4] = {}, rev_key[4] = {};
 		bool have = false, dup = false;
+		bool has_rev = false, has_cfp = false, has_rev_cfp = false;
 		int rc;
 
 		spin_lock_bh(&table_lock);
@@ -1525,6 +2604,7 @@ static void nat_add_work_fn(struct work_struct *work)
 		fwd.name = "fwd";
 		fwd.proto = req.proto;
 		fwd.to_wan = true;
+		fwd.no_in_brcm_tag = req.is_wifi;
 		fwd.dst_sw_port = 7;
 		fwd.vport = 5;
 		fwd.old_src = req.lan_ip;
@@ -1537,22 +2617,6 @@ static void nat_add_work_fn(struct work_struct *work)
 		fwd.new_dport = req.ext_port;
 		memcpy(fwd.dst_mac, req.wan_dst_mac, ETH_ALEN);
 		memcpy(fwd.src_mac, req.wan_src_mac, ETH_ALEN);
-
-		rev.name = "rev";
-		rev.proto = req.proto;
-		rev.to_wan = false;
-		rev.dst_sw_port = req.lan_sw_port;
-		rev.vport = 2;
-		rev.old_src = req.ext_ip;
-		rev.old_dst = req.wan_ip;
-		rev.new_src = req.ext_ip;
-		rev.new_dst = req.lan_ip;
-		rev.old_sport = req.ext_port;
-		rev.old_dport = req.wan_port;
-		rev.new_sport = req.ext_port;
-		rev.new_dport = req.lan_port;
-		memcpy(rev.dst_mac, req.lan_dst_mac, ETH_ALEN);
-		memcpy(rev.src_mac, req.lan_src_mac, ETH_ALEN);
 
 		if (req.proto == IPPROTO_TCP) {
 			spin_lock_bh(&req.ct->lock);
@@ -1567,42 +2631,108 @@ static void nat_add_work_fn(struct work_struct *work)
 			nf_ct_put(req.ct);
 			continue;
 		}
-		rc = natc_flow_add(&rev, idx * 2 + 1, &rev_slot, rev_key);
-		if (rc) {
-			natc_flow_del(fwd_slot, fwd_key);
-			nf_ct_put(req.ct);
-			continue;
-		}
-		dma_wmb();
+		if (!req.is_wifi) {
+			rev.name = "rev";
+			rev.proto = req.proto;
+			rev.to_wan = false;
+			rev.dst_sw_port = req.lan_sw_port;
+			rev.vport = 2;
+			rev.old_src = req.ext_ip;
+			rev.old_dst = req.wan_ip;
+			rev.new_src = req.ext_ip;
+			rev.new_dst = req.lan_ip;
+			rev.old_sport = req.ext_port;
+			rev.old_dport = req.wan_port;
+			rev.new_sport = req.ext_port;
+			rev.new_dport = req.lan_port;
+			memcpy(rev.dst_mac, req.lan_dst_mac, ETH_ALEN);
+			memcpy(rev.src_mac, req.lan_src_mac, ETH_ALEN);
 
-		rc = cfp_rule_add(sf2_state.cfp, idx * 2 + 1, req.lan_sw_port, 5, req.proto,
-				  req.lan_ip, req.ext_ip, req.lan_port, req.ext_port);
-		if (rc) {
-			natc_flow_del(rev_slot, rev_key);
-			natc_flow_del(fwd_slot, fwd_key);
-			nf_ct_put(req.ct);
-			continue;
+			rc = natc_flow_add(&rev, idx * 2 + 1, &rev_slot, rev_key);
+			if (rc) {
+				natc_flow_del(fwd_slot, fwd_key);
+				nf_ct_put(req.ct);
+				continue;
+			}
+			dma_wmb();
+
+			rc = cfp_rule_add(sf2_state.cfp, idx * 2 + 1, req.lan_sw_port, 5, req.proto,
+					  req.lan_ip, req.ext_ip, req.lan_port, req.ext_port);
+			if (rc) {
+				natc_flow_del(rev_slot, rev_key);
+				natc_flow_del(fwd_slot, fwd_key);
+				nf_ct_put(req.ct);
+				continue;
+			}
+			rc = cfp_rule_add(sf2_state.cfp, idx * 2 + 2, 7, 5, req.proto,
+					  req.ext_ip, req.wan_ip, req.ext_port, req.wan_port);
+			if (rc) {
+				(void)cfp_rule_del(sf2_state.cfp, idx * 2 + 1);
+				natc_flow_del(rev_slot, rev_key);
+				natc_flow_del(fwd_slot, fwd_key);
+				nf_ct_put(req.ct);
+				continue;
+			}
+			cfp_port_refs[req.lan_sw_port]++;
+			cfp_port_refs[7]++;
+			cfp_update_ctl();
+			has_rev = true;
+			has_cfp = true;
+			has_rev_cfp = true;
+		} else if (dhd_lookup_flowring(req.wifi_radio, req.wifi_ifidx,
+					       req.lan_dst_mac, &wifi_frid, &wifi_prio)) {
+			rev.name = "rev_wifi";
+			rev.proto = req.proto;
+			rev.to_wan = false;
+			rev.to_wifi = true;
+			rev.wifi_radio = req.wifi_radio;
+			rev.wifi_ifidx = req.wifi_ifidx;
+			rev.wifi_prio = wifi_prio;
+			rev.wifi_flow_ring_id = wifi_frid;
+			rev.old_src = req.ext_ip;
+			rev.old_dst = req.wan_ip;
+			rev.new_src = req.ext_ip;
+			rev.new_dst = req.lan_ip;
+			rev.old_sport = req.ext_port;
+			rev.old_dport = req.wan_port;
+			rev.new_sport = req.ext_port;
+			rev.new_dport = req.lan_port;
+			memcpy(rev.dst_mac, req.lan_dst_mac, ETH_ALEN);
+			memcpy(rev.src_mac, req.lan_src_mac, ETH_ALEN);
+
+			rc = natc_flow_add(&rev, idx * 2 + 1, &rev_slot, rev_key);
+			if (!rc) {
+				dma_wmb();
+				rc = cfp_rule_add(sf2_state.cfp, idx * 2 + 2, 7, 5, req.proto,
+						  req.ext_ip, req.wan_ip, req.ext_port, req.wan_port);
+				if (!rc) {
+					cfp_port_refs[7]++;
+					cfp_update_ctl();
+					has_rev = true;
+					has_rev_cfp = true;
+					atomic64_inc(&stat_wifi_rev_added);
+				} else {
+					natc_flow_del(rev_slot, rev_key);
+				}
+			}
+		} else {
+			dma_wmb();
 		}
-		rc = cfp_rule_add(sf2_state.cfp, idx * 2 + 2, 7, 5, req.proto,
-				  req.ext_ip, req.wan_ip, req.ext_port, req.wan_port);
-		if (rc) {
-			(void)cfp_rule_del(sf2_state.cfp, idx * 2 + 1);
-			natc_flow_del(rev_slot, rev_key);
-			natc_flow_del(fwd_slot, fwd_key);
-			nf_ct_put(req.ct);
-			continue;
-		}
-		cfp_port_refs[req.lan_sw_port]++;
-		cfp_port_refs[7]++;
-		cfp_update_ctl();
 
 		e = &flow_table[idx];
 		spin_lock_bh(&table_lock);
 		memset(e, 0, sizeof(*e));
 		e->active = true;
+		e->is_wifi = req.is_wifi;
+		e->has_rev = has_rev;
+		e->has_cfp = has_cfp;
+		e->has_rev_cfp = has_rev_cfp;
 		e->ct = req.ct;
 		e->proto = req.proto;
 		e->lan_sw_port = req.lan_sw_port;
+		e->wifi_radio = req.wifi_radio;
+		e->wifi_ifidx = req.wifi_ifidx;
+		e->wifi_flow_ring_id = wifi_frid;
 		e->lan_ip = req.lan_ip;
 		e->ext_ip = req.ext_ip;
 		e->wan_ip = req.wan_ip;
@@ -1621,6 +2751,8 @@ static void nat_add_work_fn(struct work_struct *work)
 		spin_unlock_bh(&table_lock);
 
 		atomic64_inc(&stat_total_added);
+		if (req.is_wifi)
+			atomic64_inc(&stat_wifi_added);
 	}
 	mutex_unlock(&hw_lock);
 }
@@ -1675,6 +2807,17 @@ static void record_punt_sample(const struct punt_sample *s)
 	spin_unlock_bh(&table_lock);
 }
 
+/* Wi-Fi punts encode (radio << 3) | ifidx in the SSID field. */
+static struct net_device *dhd_resolve_punt_dev(u32 ssid)
+{
+	u32 radio = (ssid >> 3) & 3U;
+	u32 ifidx = ssid & 7U;
+
+	if (radio < DHD_MAX_RADIOS && READ_ONCE(dhd_radios[radio].attached))
+		return rcu_dereference(dhd_radios[radio].ifaces[ifidx]);
+	return NULL;
+}
+
 static enum hrtimer_restart rx_timer_fn(struct hrtimer *timer)
 {
 	unsigned int done;
@@ -1685,10 +2828,12 @@ static enum hrtimer_restart rx_timer_fn(struct hrtimer *timer)
 		u32 buf_off = FLOW_BYTES + HOST_BUFFERS + rx_head * HOST_BUFFER;
 		u32 w0, w1, w2, len, rport, reason, tag_len = 0;
 		const u8 *pkt;
-		const char *ifname;
+		const char *ifname = NULL;
 		struct net_device *in_dev;
 		struct sk_buff *skb;
 		int sw_port;
+		bool is_wifi_punt = false;
+		u32 wifi_ssid = 0;
 
 		sync_ram_from_dev(desc_off, 16);
 		w2 = swab32(desc[2]);
@@ -1734,17 +2879,33 @@ static enum hrtimer_restart rx_timer_fn(struct hrtimer *timer)
 				if ((pkt[14] & 0xe0) == 0x20 && (pkt[15] & 0x1f) <= 3)
 					sw_port = pkt[15] & 0x1f;
 			}
+		} else if (rport == DHD_RPORT_WIFI) {
+			wifi_ssid = (w0 >> 20) & 0xffU;
+
+			atomic64_inc(&stat_punt_wifi);
+			WRITE_ONCE(last_wifi_w0, w0);
+			WRITE_ONCE(last_wifi_w1, w1);
+			WRITE_ONCE(last_wifi_eth, len >= ETH_HLEN ? get_unaligned_be16(pkt + 12) : 0);
+			is_wifi_punt = true;
+			sw_port = 0x80 | (int)(wifi_ssid & 0x7fU);
 		} else {
 			sw_port = -1;
 		}
 
-		ifname = sw_port_name(sw_port);
-		if (!ifname || len < 14 + tag_len + 20 || len > HOST_BUFFER) {
-			atomic64_inc(&stat_rx_dropped);
-			goto refill;
+		if (is_wifi_punt) {
+			if (len < ETH_HLEN || len > HOST_BUFFER) {
+				atomic64_inc(&stat_rx_dropped);
+				goto refill;
+			}
+		} else {
+			ifname = sw_port_name(sw_port);
+			if (!ifname || len < 14 + tag_len + 20 || len > HOST_BUFFER) {
+				atomic64_inc(&stat_rx_dropped);
+				goto refill;
+			}
 		}
 
-		if (get_unaligned_be16(pkt + 12 + tag_len) == ETH_P_IP) {
+		if (len >= 14 + tag_len + 20 && get_unaligned_be16(pkt + 12 + tag_len) == ETH_P_IP) {
 			const struct iphdr *iph = (const struct iphdr *)(pkt + 14 + tag_len);
 			struct punt_sample ps = {
 				.reason = (u8)reason,
@@ -1806,7 +2967,8 @@ static enum hrtimer_restart rx_timer_fn(struct hrtimer *timer)
 		}
 
 		rcu_read_lock();
-		in_dev = dev_get_by_name_rcu(&init_net, ifname);
+		in_dev = is_wifi_punt ? dhd_resolve_punt_dev(wifi_ssid) :
+					dev_get_by_name_rcu(&init_net, ifname);
 		if (in_dev && netif_running(in_dev)) {
 			unsigned int out_len = len - tag_len;
 
@@ -1838,9 +3000,14 @@ refill:
 		rx_head = (rx_head + 1) % RING_ENTRIES;
 	}
 
+	if (READ_ONCE(nat_running) && READ_ONCE(dhd_attached_count))
+		done += dhd_poll_complete_rings();
+
 	if (!READ_ONCE(nat_running))
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(timer, ms_to_ktime(1));
+	hrtimer_forward_now(timer, done ? ns_to_ktime(100000) :
+			    READ_ONCE(dhd_attached_count) ? ns_to_ktime(250000) :
+			    ms_to_ktime(1));
 	return HRTIMER_RESTART;
 }
 
@@ -1877,24 +3044,26 @@ static void nat_gc_work_fn(struct work_struct *work)
 			atomic64_add(dbytes, &stat_hw_fwd_bytes);
 			active_now = true;
 		}
-		natc_read_stats(e->rev_slot, e->rev_key, &pkts, &bytes);
-		dpkts = (pkts - e->last_rev_pkts) & 0xffffffU;
-		dbytes = bytes - e->last_rev_bytes;
-		e->last_rev_pkts = pkts;
-		e->last_rev_bytes = bytes;
-		if (dpkts) {
-			e->rev_pkts += dpkts;
-			e->rev_bytes += dbytes;
-			atomic64_add(dpkts, &stat_hw_rev_pkts);
-			atomic64_add(dbytes, &stat_hw_rev_bytes);
-			active_now = true;
+		if (e->has_rev) {
+			natc_read_stats(e->rev_slot, e->rev_key, &pkts, &bytes);
+			dpkts = (pkts - e->last_rev_pkts) & 0xffffffU;
+			dbytes = bytes - e->last_rev_bytes;
+			e->last_rev_pkts = pkts;
+			e->last_rev_bytes = bytes;
+			if (dpkts) {
+				e->rev_pkts += dpkts;
+				e->rev_bytes += dbytes;
+				atomic64_add(dpkts, &stat_hw_rev_pkts);
+				atomic64_add(dbytes, &stat_hw_rev_bytes);
+				active_now = true;
+			}
 		}
-		if (sf2_state.cfp_open && sf2_state.cfp) {
+		if ((e->has_cfp || e->has_rev_cfp) && sf2_state.cfp_open && sf2_state.cfp) {
 			u32 g = 0;
 
-			if (!cfp_rule_green(sf2_state.cfp, e->r_fwd, &g))
+			if (e->has_cfp && !cfp_rule_green(sf2_state.cfp, e->r_fwd, &g))
 				WRITE_ONCE(e->cfp_fwd_hits, g);
-			if (!cfp_rule_green(sf2_state.cfp, e->r_rev, &g))
+			if (e->has_rev_cfp && !cfp_rule_green(sf2_state.cfp, e->r_rev, &g))
 				WRITE_ONCE(e->cfp_rev_hits, g);
 		}
 		if (active_now) {
@@ -1921,6 +3090,14 @@ static void nat_stop_locked(void)
 	unsigned int i;
 
 	/* Teardown hook & async workers before releasing hw_lock-protected resources */
+#if IS_ENABLED(CONFIG_BCM4908_RUNNER_DHD)
+	if (dhd_ops_registered) {
+		bcm4908_runner_dhd_unregister(&runner_dhd_ops);
+		dhd_ops_registered = false;
+	}
+	for (i = 0; i < DHD_MAX_RADIOS; i++)
+		dhd_pcie_bar2_close(i);
+#endif
 	if (hook_registered) {
 		nf_unregister_net_hook(&init_net, &nat_nf_ops);
 		hook_registered = false;
@@ -2175,6 +3352,8 @@ static int nat_start_locked(void)
 		writel(swab32(after_start[i].value), memory_at(&runner_mem, after_start[i].offset));
 	writel(swab32(flows_phys + FLOW_BYTES + RING), memory_at(&runner_mem, RING_PLACE));
 
+	dhd_cpu_tx_wr_idx = (u8)(next[1] & 0xfU);
+	bitmap_zero(dhd_tx_slot_used, DHD_TX_SLOTS);
 	rx_head = 0;
 	memset(flow_table, 0, sizeof(flow_table));
 	memset(cfp_port_refs, 0, sizeof(cfp_port_refs));
@@ -2189,14 +3368,24 @@ static int nat_start_locked(void)
 		goto fail;
 	hook_registered = true;
 
+#if IS_ENABLED(CONFIG_BCM4908_RUNNER_DHD)
+	if (READ_ONCE(dhd_radio_mask)) {
+		if (ram_reserved && !bcm4908_runner_dhd_register(&runner_dhd_ops))
+			dhd_ops_registered = true;
+		else
+			pr_warn("ac86u_runner_nat: DHD hooks unavailable, keeping wired NAT only\n");
+	}
+#endif
+
 	hrtimer_start(&rx_timer, ms_to_ktime(1), HRTIMER_MODE_REL_SOFT);
 	schedule_delayed_work(&gc_work, msecs_to_jiffies(GC_INTERVAL_MS));
-	pr_info("ac86u_runner_nat: started (ram=%s flows=%08x buffers=%08x fw=%s max_flows=%u idle_sec=%u p5_pause=%u)\n",
+	pr_info("ac86u_runner_nat: started (ram=%s flows=%08x buffers=%08x fw=%s max_flows=%u idle_sec=%u p5_pause=%u dhd_mask=0x%x)\n",
 		ram_reserved ? "reserved" : "dynamic", flows_phys, buffers_phys,
 		fw_from_fs ? "firmware" : "sysfs",
 		clamp(READ_ONCE(max_flows), 1U, MAX_FLOWS_LIMIT),
 		clamp(READ_ONCE(idle_sec), 5U, 3600U),
-		READ_ONCE(p5_pause) ? 1 : 0);
+		READ_ONCE(p5_pause) ? 1 : 0,
+		READ_ONCE(dhd_radio_mask));
 	return 0;
 
 fail:
@@ -2222,8 +3411,12 @@ static int enable_set(const char *val, const struct kernel_param *kp)
 	mutex_lock(&hw_lock);
 	if (want && !READ_ONCE(nat_running))
 		err = nat_start_locked();
-	else if (!want && (READ_ONCE(nat_running) || mem_open || ram_held || ram_reserved || sf2_state.open))
-		nat_stop_locked();
+	else if (!want && (READ_ONCE(nat_running) || mem_open || ram_held || ram_reserved || sf2_state.open)) {
+		if (dhd_attached_count)
+			err = -EBUSY;
+		else
+			nat_stop_locked();
+	}
 	mutex_unlock(&hw_lock);
 	return err;
 }
@@ -2268,9 +3461,12 @@ MODULE_PARM_DESC(p5_pause, "Enable IEEE 802.3x RX/TX pause on SF2 port 5 (0=0xcb
 
 static int stats_get(char *buf, const struct kernel_param *kp)
 {
+	s64 slot_busy = atomic64_read(&stat_dhd_slot_busy);
+	s64 queue_busy = atomic64_read(&stat_dhd_queue_busy);
 	u64 rx_cnt = 0, tx_cnt = 0, rx_good = 0, tx_good = 0;
 	struct sf2_port_mib lan = {}, p5 = {}, p7 = {};
 	u32 f0 = 0, f1 = 0, fphys, bphys, cfp_ctl = 0, jumbo = 0;
+	u32 tx_level = 0, ring_drops = 0;
 	u32 ovr5 = 0, mac_cmd = 0, lnk = 0, spd = 0, fc_p = 0, fc_d = 0;
 	u32 lp_reason, lp_rport, lp_len;
 	u8 lp_proto, lp_flags;
@@ -2334,6 +3530,11 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 		tx_cnt = swab32(readl(mac1_cntrs + 0xa8)) - emac1_tx_base;
 		tx_good = swab32(readl(mac1_cntrs + 0xec)) - emac1_tx_good_base;
 	}
+	if (running && mem_open && dhd_attached_count) {
+		tx_level = swab32(readl(memory_at(&runner_mem, DHD_TX_POST_THRESH)));
+		for (n = 0; n < 5; n++)
+			ring_drops += swab32(readl(memory_at(&runner_mem, DHD_FLRING_DROPS + 4 * n)));
+	}
 	if (fpm) {
 		f0 = readl(fpm + 0x54) & 0x3ffffU;
 		f1 = readl(fpm + 0x74) & 0x3ffffU;
@@ -2392,6 +3593,7 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 		"punt_other %lld\n"
 		"punt_wan %lld\n"
 		"punt_lan %lld\n"
+		"punt_wifi %lld\n"
 		"punt_tcp_finrst %lld\n"
 		"punt_tcp_ack %lld\n"
 		"punt_tcp_pshack %lld\n"
@@ -2403,6 +3605,22 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 		"skip_double_nat %lld\n"
 		"skip_full %lld\n"
 		"dry_candidates %lld\n"
+		"dhd_radio_mask 0x%x\n"
+		"dhd_attached %u\n"
+		"dhd_tx_flowrings %u\n"
+		"dhd_tx_xmit %lld\n"
+		"dhd_tx_cpl %lld\n"
+		"dhd_tx_bad_cpl %lld\n"
+		"dhd_tx_disable_fail %lld\n"
+		"dhd_tx_in_use %u\n"
+		"dhd_tx_threshold %u\n"
+		"dhd_tx_ring_drops %u\n"
+		"dhd_tx_busy %lld\n"
+		"dhd_tx_slot_busy %lld\n"
+		"dhd_tx_queue_busy %lld\n"
+		"wifi_flows_added %lld\n"
+		"wifi_rev_added %lld\n"
+		"last_wifi w0=%08x w1=%08x eth=%04x\n"
 		"free_fpm_0 %u\n"
 		"free_fpm_1 %u\n",
 		running ? 1 : 0,
@@ -2439,6 +3657,7 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 		(long long)atomic64_read(&stat_punt_other),
 		(long long)atomic64_read(&stat_punt_wan),
 		(long long)atomic64_read(&stat_punt_lan),
+		(long long)atomic64_read(&stat_punt_wifi),
 		(long long)atomic64_read(&stat_punt_tcp_finrst),
 		(long long)atomic64_read(&stat_punt_tcp_ack),
 		(long long)atomic64_read(&stat_punt_tcp_pshack),
@@ -2451,6 +3670,20 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 		(long long)atomic64_read(&stat_skip_double_nat),
 		(long long)atomic64_read(&stat_skip_full),
 		(long long)atomic64_read(&stat_dry_candidates),
+		READ_ONCE(dhd_radio_mask),
+		READ_ONCE(dhd_attached_count),
+		READ_ONCE(dhd_radios[0].active_flowrings) + READ_ONCE(dhd_radios[1].active_flowrings),
+		(long long)atomic64_read(&stat_dhd_tx_xmit),
+		(long long)atomic64_read(&stat_dhd_tx_cpl),
+		(long long)atomic64_read(&stat_dhd_bad_cpl),
+		(long long)atomic64_read(&stat_dhd_disable_fail),
+		tx_level & 0xffff, tx_level >> 16, ring_drops,
+		slot_busy + queue_busy, slot_busy, queue_busy,
+		(long long)atomic64_read(&stat_wifi_added),
+		(long long)atomic64_read(&stat_wifi_rev_added),
+		READ_ONCE(last_wifi_w0),
+		READ_ONCE(last_wifi_w1),
+		READ_ONCE(last_wifi_eth),
 		f0, f1);
 }
 
@@ -2497,14 +3730,34 @@ static int flows_get(char *buf, const struct kernel_param *kp)
 
 		if (!e->active)
 			continue;
-		len += sysfs_emit_at(buf, len,
-			"%u %s %pI4:%u -> %pI4:%u via %pI4:%u p%u->7 natc=%04x/%04x cfp=%u/%u(%u/%u) fwd=%llu/%llu rev=%llu/%llu age=%lus\n",
-			i, e->proto == IPPROTO_TCP ? "tcp" : "udp",
-			&lip, e->lan_port, &eip, e->ext_port, &wip, e->wan_port,
-			e->lan_sw_port, e->fwd_slot, e->rev_slot, e->r_fwd, e->r_rev,
-			READ_ONCE(e->cfp_fwd_hits), READ_ONCE(e->cfp_rev_hits),
-			e->fwd_pkts, e->fwd_bytes, e->rev_pkts, e->rev_bytes,
-			(jiffies - e->last_active) / HZ);
+		if (e->is_wifi) {
+			if (e->has_rev)
+				len += sysfs_emit_at(buf, len,
+					"%u %s %pI4:%u -> %pI4:%u via %pI4:%u w%u.%u(fr=%u)<->7 natc=%04x/%04x cfp=-/%u(%u) fwd=%llu/%llu rev=%llu/%llu age=%lus\n",
+					i, e->proto == IPPROTO_TCP ? "tcp" : "udp",
+					&lip, e->lan_port, &eip, e->ext_port, &wip, e->wan_port,
+					e->wifi_radio, e->wifi_ifidx, e->wifi_flow_ring_id,
+					e->fwd_slot, e->rev_slot, e->r_rev, READ_ONCE(e->cfp_rev_hits),
+					e->fwd_pkts, e->fwd_bytes, e->rev_pkts, e->rev_bytes,
+					(jiffies - e->last_active) / HZ);
+			else
+				len += sysfs_emit_at(buf, len,
+					"%u %s %pI4:%u -> %pI4:%u via %pI4:%u w%u.%u->7 natc=%04x/- cfp=- fwd=%llu/%llu rev=- age=%lus\n",
+					i, e->proto == IPPROTO_TCP ? "tcp" : "udp",
+					&lip, e->lan_port, &eip, e->ext_port, &wip, e->wan_port,
+					e->wifi_radio, e->wifi_ifidx, e->fwd_slot,
+					e->fwd_pkts, e->fwd_bytes,
+					(jiffies - e->last_active) / HZ);
+		} else {
+			len += sysfs_emit_at(buf, len,
+				"%u %s %pI4:%u -> %pI4:%u via %pI4:%u p%u->7 natc=%04x/%04x cfp=%u/%u(%u/%u) fwd=%llu/%llu rev=%llu/%llu age=%lus\n",
+				i, e->proto == IPPROTO_TCP ? "tcp" : "udp",
+				&lip, e->lan_port, &eip, e->ext_port, &wip, e->wan_port,
+				e->lan_sw_port, e->fwd_slot, e->rev_slot, e->r_fwd, e->r_rev,
+				READ_ONCE(e->cfp_fwd_hits), READ_ONCE(e->cfp_rev_hits),
+				e->fwd_pkts, e->fwd_bytes, e->rev_pkts, e->rev_bytes,
+				(jiffies - e->last_active) / HZ);
+		}
 	}
 	spin_unlock_bh(&table_lock);
 	return len;

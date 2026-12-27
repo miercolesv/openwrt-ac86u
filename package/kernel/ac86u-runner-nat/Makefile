@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=ac86u-runner-nat
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0
 
 include $(INCLUDE_DIR)/package.mk
@@ -17,7 +17,8 @@ endef
 define KernelPackage/ac86u-runner-nat/description
   Live IPv4 TCP/UDP hardware NAT offload for the ASUS RT-AC86U using Starfighter 2
   CFP steering and Runner EMAC 1 (switch port 5, 2 Gbit/s) while Linux keeps port 8.
-  Not auto-loaded: /etc/init.d/runner-nat starts it once per boot via UCI.
+  Supports both PCIe Wi-Fi radios through brcmfmac. The runner-nat service
+  starts it once per boot before Wi-Fi probe according to /etc/config/runner_nat.
 endef
 
 define KernelPackage/ac86u-runner-nat/conffiles
