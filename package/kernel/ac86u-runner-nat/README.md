@@ -54,7 +54,11 @@ is limited to one sysfs page. Check `dhd_tx_bad_cpl` and
 `dhd_tx_disable_fail` for zero and watch `dhd_tx_ring_drops` during
 downloads.
 
-The runtime drivers have been exercised through two band changes on
-one RT-AC86U. Ring-full drops were observed under load. Cold boot of
-the integrated package and sustained simultaneous loads on both radios
-still need hardware validation.
+On the development image, one client switched from 2.4 GHz to 5 GHz
+and back in a single boot. All 24 iperf3 data sockets matched live
+hardware counters in both directions. The six five-second samples
+showed 99.8–100% aggregate CPU idle. The test recorded 1,759 ring-full
+drops and 3,820 completions for 3,822 host TX requests at shutdown.
+When traffic subsides, compare `dhd_tx_xmit` with `dhd_tx_cpl` for a
+persistent gap. Cold boot of the integrated package and sustained
+simultaneous loads on both radios still need hardware validation.

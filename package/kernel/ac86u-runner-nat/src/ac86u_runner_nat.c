@@ -1764,7 +1764,6 @@ static int dhd_tx_xmit(struct pci_dev *pdev, u16 flowid, u8 ifidx,
 	u32 radio, slot_off, slot_phys, w0, w1;
 	u8 *slot_virt;
 	void __iomem *at;
-	unsigned int retries;
 	int err;
 
 	if (!pdev || !pdev->bus || !skb || flowid >= DHD_MAX_FLOWRINGS)
@@ -1785,11 +1784,10 @@ static int dhd_tx_xmit(struct pci_dev *pdev, u16 flowid, u8 ifidx,
 
 	(void)dhd_poll_complete_rings_locked();
 	pkt_idx = find_first_zero_bit(dhd_tx_slot_used, DHD_TX_SLOTS);
-	for (retries = 0; pkt_idx >= DHD_TX_SLOTS && retries < 20U; retries++) {
-		udelay(5);
-		(void)dhd_poll_complete_rings_locked();
-		pkt_idx = find_first_zero_bit(dhd_tx_slot_used, DHD_TX_SLOTS);
-	}
+	/* brcmfmac retries after dropping its commonring lock. Let the
+	 * completion timer and the other radio run instead of polling
+	 * with interrupts disabled while all host slots are occupied.
+	 */
 	if (pkt_idx >= DHD_TX_SLOTS) {
 		atomic64_inc(&stat_dhd_slot_busy);
 		spin_unlock_irqrestore(&dhd_tx_lock, flags);
